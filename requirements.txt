@@ -1,0 +1,118 @@
+# ============================================================
+# Multimodal RAG Platform — Python 3.12
+# ============================================================
+# Tiered by roadmap phase. Everything above "PHASE 3+" is what you
+# need to run today; the rest is commented out until that phase lands.
+#
+#   pip install -r requirements.txt
+#   pip freeze > requirements.lock.txt   # commit the lock, not the floors
+#
+# Version floors are minimums known to work, not pins. Lock after install.
+# ============================================================
+
+
+# ------------------------------------------------------------
+# PDF parsing — what V1 uses today
+# ------------------------------------------------------------
+pymupdf>=1.24.0                 # text extraction, page rendering, embedded images
+pdfplumber>=0.11.0              # table extraction
+pytesseract>=0.3.10             # OCR wrapper — REQUIRES the tesseract binary (brew install tesseract)
+pillow>=10.3.0                  # image I/O for the OCR path
+pandas>=2.2.0                   # table -> DataFrame
+tabulate>=0.9.0                 # REQUIRED by DataFrame.to_markdown() — silent ImportError without it
+
+
+# ------------------------------------------------------------
+# Document model
+# ------------------------------------------------------------
+langchain-core>=0.3.0           # Document objects only; the full langchain package is not needed
+
+
+# ------------------------------------------------------------
+# Config & logging
+# ------------------------------------------------------------
+pydantic>=2.7.0                 # typed domain models, replacing Dict[str, Any]
+pydantic-settings>=2.3.0        # env-driven settings, replacing the hardcoded Tesseract path
+python-dotenv>=1.0.0
+structlog>=24.1.0               # structured logging (your CustomLogger already emits kwargs)
+
+
+# ------------------------------------------------------------
+# API layer — Phase 1.5
+# ------------------------------------------------------------
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9         # multipart form parsing for uploads
+sse-starlette>=2.1.0            # streaming tokens + job progress
+httpx>=0.27.0                   # service-to-service calls; also the test client
+
+
+# ------------------------------------------------------------
+# Vector store — Phase 1.5
+# ------------------------------------------------------------
+qdrant-client>=1.9.0
+
+
+# ------------------------------------------------------------
+# Embeddings — Phase 1.5
+# ------------------------------------------------------------
+fastembed>=0.3.0                # dense + sparse (BM25/SPLADE) without a torch dependency
+# sentence-transformers>=3.0.0  # only if you self-host bge-large; pulls torch (~2GB)
+
+
+# ------------------------------------------------------------
+# Generation
+# ------------------------------------------------------------
+# Pick your provider — you need at most one of these.
+# anthropic>=0.34.0
+# openai>=1.40.0
+tenacity>=8.3.0                 # retry/backoff around every external model call
+
+
+# ------------------------------------------------------------
+# Testing & tooling
+# ------------------------------------------------------------
+pytest>=8.2.0
+pytest-asyncio>=0.23.0
+ruff>=0.5.0
+mypy>=1.10.0
+
+
+# ============================================================
+# PHASE 3+ — uncomment as each phase lands.
+# Installing these early gives you a slow env and nothing to run.
+# ============================================================
+
+# --- Storage & metadata (Phase 3) ---
+# boto3>=1.34.0                 # S3 / MinIO
+# sqlalchemy[asyncio]>=2.0.30
+# asyncpg>=0.29.0
+# alembic>=1.13.0
+
+# --- Async ingestion (Phase 3) ---
+# celery[redis]>=5.4.0          # or: arq>=0.26.0 for a lighter async-native option
+# redis>=5.0.0
+
+# --- Auth & tenancy (Phase 4) ---
+# pyjwt[crypto]>=2.8.0
+# authlib>=1.3.0                # OIDC discovery + token validation
+
+# --- Reranking (Phase 5) ---
+# torch>=2.3.0                  # heavy; MPS on Apple Silicon, CUDA on Linux
+# sentence-transformers>=3.0.0  # CrossEncoder for bge-reranker-v2-m3
+# FlagEmbedding>=1.2.10         # alternative reranker implementation
+
+# --- Table intelligence (Phase 6) ---
+# duckdb>=1.0.0                 # SQL over normalized tables — the aggregation path
+# pyarrow>=16.0.0               # Parquet for the normalized table store
+
+# --- Evaluation (Phase 3.5 / 7) ---
+# ragas>=0.1.13                 # faithfulness, answer relevancy, context precision/recall
+# datasets>=2.20.0              # ragas dependency
+# pytrec-eval>=0.5              # nDCG / MRR / recall@k
+
+# --- Observability (Phase 7) ---
+# opentelemetry-sdk>=1.25.0
+# opentelemetry-instrumentation-fastapi>=0.46b0
+# opentelemetry-exporter-otlp>=1.25.0
+# prometheus-client>=0.20.0

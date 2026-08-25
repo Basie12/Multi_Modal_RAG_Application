@@ -1,0 +1,21 @@
+# Versioned retrieval configuration. Every eval run records a config_id
+# so releases are comparable. Change ONE field per experiment.
+config_id: cfg_baseline
+embedder: BAAI/bge-large-en-v1.5
+chunking:
+  size: 512
+  overlap: 0.15
+  strategy: clause_boundary
+retrieval:
+  dense_k: 100
+  sparse_k: 100
+  fusion: rrf
+  rrf_k: 60
+reranker:
+  model: BAAI/bge-reranker-v2-m3
+  top_n: 50
+  out_k: 6
+  tau: 0.35
+generator:
+  temperature: 0.1
+prompt_version: p_001

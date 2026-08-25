@@ -1,0 +1,20 @@
+.venv/
+.env
+data/parsed_pdf_output/
+__pycache__/logs/
+
+# --- environment ---
+.venv/
+.env
+__pycache__/
+*.py[cod]
+
+# --- runtime output ---
+logs/
+data/parsed_pdf_output/
+data/qdrant/
+
+# --- os / editor ---
+.DS_Store
+.vscode/
+.idea/

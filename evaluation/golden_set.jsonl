@@ -1,0 +1,1 @@
+{"id": "eval_001", "question": "What is the notice period for termination for convenience in the Acme MSA?", "expected_source": {"document_id": "d_placeholder", "page_no": 12, "chunk_ids": ["c_placeholder"]}, "expected_answer": "Sixty (60) days written notice.", "answer_type": "extractive", "content_type": "text", "clause_type": "termination", "difficulty": "easy"}
