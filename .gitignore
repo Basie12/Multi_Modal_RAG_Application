@@ -18,3 +18,4 @@ data/qdrant/
 .DS_Store
 .vscode/
 .idea/
+evaluation/results/*.json

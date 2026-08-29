@@ -1,2 +1,193 @@
-"""search(query, ctx) -- the ONLY public retrieval entry point.
-No caller may supply a raw filter."""
+# -*- coding: utf-8 -*-
+"""src/retrieval/service.py — query -> hybrid search -> rerank -> abstain."""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Any, Optional, Protocol
+
+from pydantic import BaseModel, Field
+
+from config.settings import settings
+from logger.custom_logger import CustomLogger
+from src.core.context import UserContext
+from src.ingestion.embedder import CachedEmbedder, build_embedder
+from src.repositories.qdrant_repo import QdrantRepository
+
+logger = CustomLogger().get_logger(__name__)
+
+
+class RetrievedChunk(BaseModel):
+    chunk_id: str
+    document_id: str
+    page_no: int
+    content_type: str
+    text: str
+    score: float
+    rerank_score: Optional[float] = None
+    section_ref: Optional[str] = None
+    title: Optional[str] = None
+    image_uri: Optional[str] = None
+    table_uri: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def final_score(self) -> float:
+        return self.rerank_score if self.rerank_score is not None else self.score
+
+    @property
+    def source_label(self) -> str:
+        parts = [self.title or self.document_id, f"p. {self.page_no}"]
+        if self.section_ref:
+            parts.append(f"§ {self.section_ref}")
+        return " — ".join(parts)
+
+
+class RetrievalResult(BaseModel):
+    query: str
+    chunks: list[RetrievedChunk] = Field(default_factory=list)
+    abstained: bool = False
+    abstain_reason: Optional[str] = None
+    candidates_considered: int = 0
+    reranked: bool = False
+    latency_ms: float = 0.0
+
+    @property
+    def top_score(self) -> float:
+        return self.chunks[0].final_score if self.chunks else 0.0
+
+    def summary(self) -> str:
+        if self.abstained:
+            return f"[abstained] {self.abstain_reason} (top={self.top_score:.3f})"
+        return (
+            f"{len(self.chunks)} chunks from {self.candidates_considered} candidates "
+            f"(rerank={self.reranked}, top={self.top_score:.3f}) in {self.latency_ms:.0f}ms"
+        )
+
+
+class Reranker(Protocol):
+    name: str
+    def rerank(self, query: str, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]: ...
+
+
+class CrossEncoderReranker:
+    """Scores query and chunk together, unlike independent bi-encoder vectors."""
+
+    def __init__(self, model_name: Optional[str] = None):
+        from sentence_transformers import CrossEncoder
+        self.name = model_name or settings.reranker_model
+        logger.info("reranker_loading", model=self.name)
+        self._model = CrossEncoder(self.name)
+        logger.info("reranker_ready", model=self.name)
+
+    def rerank(self, query, chunks):
+        if not chunks:
+            return chunks
+        scores = self._model.predict([(query, c.text) for c in chunks])
+        for chunk, score in zip(chunks, scores):
+            chunk.rerank_score = 1.0 / (1.0 + math.exp(-float(score)))
+        return sorted(chunks, key=lambda c: c.final_score, reverse=True)
+
+
+class NoOpReranker:
+    """Keeps fusion order. A real degraded mode, not just a test double.
+
+    `name = "none"` is the signal the service checks — not class identity,
+    which a subclass could defeat silently.
+    """
+
+    name = "none"
+
+    def rerank(self, query, chunks):
+        return chunks
+
+
+def build_reranker(enabled: bool = True) -> Reranker:
+    if not enabled:
+        return NoOpReranker()
+    try:
+        return CrossEncoderReranker()
+    except Exception as exc:
+        logger.warning("reranker_unavailable", error=str(exc),
+                       note="serving fused hybrid order; results are not reranked")
+        return NoOpReranker()
+
+
+class RetrievalService:
+    """Hybrid retrieval with reranking and abstention."""
+
+    def __init__(self, repository=None, embedder=None, reranker=None,
+                 enable_rerank: bool = True, offline: bool = False):
+        self.repository = repository or QdrantRepository()
+        self.embedder = embedder or build_embedder(offline=offline)
+        self.reranker = reranker or build_reranker(enabled=enable_rerank and not offline)
+
+    def search(self, query: str, ctx: UserContext, top_k=None, candidate_limit=None,
+               content_types=None, document_ids=None, abstain_threshold=None) -> RetrievalResult:
+        started = time.perf_counter()
+        top_k = top_k or settings.context_top_k
+        candidates = candidate_limit or settings.rerank_top_n
+        threshold = abstain_threshold if abstain_threshold is not None else settings.abstain_threshold
+
+        if not query.strip():
+            return RetrievalResult(query=query, abstained=True, abstain_reason="empty query")
+
+        dense = self.embedder.embed_query(query)
+        sparse = self.embedder.embed_query_sparse(query)
+
+        hits = self.repository.search(
+            ctx=ctx, dense_vector=dense, sparse_vector=sparse, limit=candidates,
+            content_types=content_types, document_ids=document_ids)
+
+        if not hits:
+            elapsed = (time.perf_counter() - started) * 1000
+            logger.info("retrieval_empty", latency_ms=round(elapsed, 1))
+            return RetrievalResult(query=query, abstained=True,
+                                   abstain_reason="no documents matched the access filter",
+                                   latency_ms=elapsed)
+
+        chunks = [self._to_chunk(h) for h in hits]
+
+        # Checked by capability, not class identity: a NoOpReranker subclass
+        # that does real scoring must not be treated as a no-op, or
+        # abstention silently stops running.
+        reranked = getattr(self.reranker, "name", "none") != "none"
+        chunks = self.reranker.rerank(query, chunks)
+        selected = chunks[:top_k]
+
+        top_score = selected[0].final_score if selected else 0.0
+        if reranked and top_score < threshold:
+            elapsed = (time.perf_counter() - started) * 1000
+            logger.info("retrieval_abstained", top_score=round(top_score, 4),
+                        threshold=threshold, latency_ms=round(elapsed, 1))
+            return RetrievalResult(
+                query=query, chunks=selected, abstained=True,
+                abstain_reason=(f"best match scored {top_score:.2f}, below the "
+                                f"{threshold:.2f} confidence threshold"),
+                candidates_considered=len(hits), reranked=reranked, latency_ms=elapsed)
+
+        elapsed = (time.perf_counter() - started) * 1000
+        logger.info("retrieval_completed", candidates=len(hits), returned=len(selected),
+                    reranked=reranked, top_score=round(top_score, 4),
+                    latency_ms=round(elapsed, 1))
+        return RetrievalResult(query=query, chunks=selected,
+                               candidates_considered=len(hits), reranked=reranked,
+                               latency_ms=elapsed)
+
+    @staticmethod
+    def _to_chunk(hit: dict) -> RetrievedChunk:
+        reserved = {"id", "score", "chunk_id", "document_id", "page_no", "content_type",
+                    "text", "section_ref", "title", "image_uri", "table_uri"}
+        return RetrievedChunk(
+            chunk_id=str(hit.get("chunk_id") or hit.get("id")),
+            document_id=str(hit.get("document_id", "unknown")),
+            page_no=int(hit.get("page_no", 0)),
+            content_type=str(hit.get("content_type", "text")),
+            text=str(hit.get("text", "")),
+            score=float(hit.get("score", 0.0)),
+            section_ref=hit.get("section_ref"),
+            title=hit.get("title"),
+            image_uri=hit.get("image_uri"),
+            table_uri=hit.get("table_uri"),
+            metadata={k: v for k, v in hit.items() if k not in reserved})
