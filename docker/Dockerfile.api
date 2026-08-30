@@ -1,1 +1,47 @@
-# FastAPI service image
+# syntax=docker/dockerfile:1.7
+ARG PYTHON_VERSION=3.12
+ARG EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
+
+FROM python:${PYTHON_VERSION}-slim AS deps
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy VIRTUAL_ENV=/opt/venv PATH="/opt/venv/bin:$PATH"
+RUN uv venv /opt/venv
+WORKDIR /build
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install -r requirements.txt fastapi "uvicorn[standard]" \
+        sse-starlette python-multipart celery redis boto3
+
+# Models baked in: Fargate storage is ephemeral, so a runtime download
+# happens on every cold start.
+FROM deps AS models
+ARG EMBEDDING_MODEL
+ENV HF_HOME=/models
+RUN mkdir -p /models && python -c "\
+from fastembed import TextEmbedding, SparseTextEmbedding; \
+TextEmbedding(model_name='${EMBEDDING_MODEL}'); \
+SparseTextEmbedding(model_name='Qdrant/bm25')"
+
+FROM python:${PYTHON_VERSION}-slim AS runtime
+ARG EMBEDDING_MODEL
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    VIRTUAL_ENV=/opt/venv PATH="/opt/venv/bin:$PATH" \
+    HF_HOME=/models EMBEDDING_MODEL=${EMBEDDING_MODEL} PYTHONPATH=/app
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN groupadd --system --gid 1001 app \
+    && useradd --system --uid 1001 --gid app --create-home app
+COPY --from=deps   /opt/venv /opt/venv
+COPY --from=models /models   /models
+WORKDIR /app
+COPY --chown=app:app config/ ./config/
+COPY --chown=app:app src/ ./src/
+COPY --chown=app:app logger/ ./logger/
+COPY --chown=app:app exception/ ./exception/
+COPY --chown=app:app prompt_library/ ./prompt_library/
+RUN chown -R app:app /models
+USER app
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS http://localhost:8000/health || exit 1
+CMD ["uvicorn","src.api.main:app","--host","0.0.0.0","--port","8000","--proxy-headers"]

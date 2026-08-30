@@ -95,8 +95,22 @@ class ComplexPDFParser:
             raise FileNotFoundError(f"PDF file not found: {self.pdf_path}")
 
     def _make_dirs(self) -> None:
+        """Create output directories, tolerating a read-only location.
+
+        These hold debug artifacts. In a container the path may not be
+        writable, and production ingestion passes save_output=False
+        anyway — so an unwritable output dir must not fail the parse.
+        """
         for directory in (self.output_dir, self.image_dir, self.page_image_dir):
-            directory.mkdir(parents=True, exist_ok=True)
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except (PermissionError, OSError) as exc:
+                logger.warning(
+                    "output_dir_unwritable",
+                    directory=str(directory),
+                    error=str(exc),
+                    note="parse artifacts will not be saved",
+                )
 
     def _content_hash(self) -> str:
         """Document-level hash. An identical re-upload short-circuits ingest."""

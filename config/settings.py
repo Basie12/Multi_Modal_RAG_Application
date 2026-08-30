@@ -17,6 +17,7 @@ Usage:
 
 from __future__ import annotations
 
+import os
 import shutil
 from functools import lru_cache
 from pathlib import Path
@@ -50,7 +51,11 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------
     project_root: Path = PROJECT_ROOT
     data_dir: Path = PROJECT_ROOT / "data"
-    output_dir: Path = PROJECT_ROOT / "data" / "parsed_pdf_output"
+    output_dir: Path = Path(
+        os.getenv("OUTPUT_DIR", str(PROJECT_ROOT / "data" / "parsed_pdf_output"))
+    )
+    """Debug artifacts from parsing. Overridden to writable scratch in
+    containers, where /app is root-owned and the process is not."""
 
     # ------------------------------------------------------------
     # Parsing — Phase 1.5
@@ -99,10 +104,48 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------
     # Models
     # ------------------------------------------------------------
-    embedding_model: str = "BAAI/bge-large-en-v1.5"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    """384-dim. Chosen over bge-large (1024-dim, 1.34GB) for deployment.
+
+    CHANGING THIS REQUIRES A FULL RE-INDEX. Qdrant collections are
+    created with a fixed vector dimension; existing points cannot be
+    reinterpreted at a new size. Recreate the collection, then re-ingest.
+
+    The size difference is what matters in a container: 130MB vs 1.34GB
+    baked into every image, on every cold start. Whether the quality
+    difference matters is an empirical question — run the golden set
+    against both and compare.
+    """
+
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
+
+    # --- Generation ---
+    llm_provider: Optional[str] = None
+    """bedrock | anthropic | openai. None = auto-detect.
+
+    Auto-detect picks Bedrock when AWS credentials resolve and no API key
+    is set, which is the state of a container running with an IAM task
+    role.
+    """
+
     generation_model: Optional[str] = None
     llm_api_key: Optional[str] = None
+    """Not used with Bedrock. Leave unset in AWS — the task role supplies
+    credentials through boto3's default chain."""
+
+    bedrock_model_id: str = "global.anthropic.claude-sonnet-4-6"
+    """Bedrock model or inference profile id.
+
+    Newer Claude models are NOT reachable through their bare model id;
+    Bedrock rejects those with an on-demand-throughput error. Use a
+    cross-region inference profile, identified by its geography prefix:
+
+        global.  dynamic routing, standard pricing
+        us. / eu. / jp.   fixed geography, ~10% regional premium
+
+    Confirm what your account and region actually expose:
+        aws bedrock list-inference-profiles --region us-east-1
+    """
 
     # ------------------------------------------------------------
     # Retrieval — Phase 5

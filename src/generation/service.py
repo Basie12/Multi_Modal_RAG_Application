@@ -107,21 +107,142 @@ class AnthropicProvider:
     def complete(
         self, system: str, content: list[dict[str, Any]], max_tokens: int = 1500
     ) -> tuple[str, int, int]:
-        kwargs = {
-            "model": self.name,
-            "max_tokens": max_tokens,
-            "system": system,
-            "messages": [{"role": "user", "content": content}],
-        }
-        try:
-            # Near-deterministic: this is extraction, not prose.
-            response = self._client.messages.create(temperature=0.1, **kwargs)
-        except TypeError:
-            # Some SDK/model combinations do not accept temperature.
-            # Sampling defaults are acceptable; failing the query is not.
-            response = self._client.messages.create(**kwargs)
+        response = self._client.messages.create(
+            model=self.name,
+            max_tokens=max_tokens,
+            temperature=0.1,  # near-deterministic: this is extraction, not prose
+            system=system,
+            messages=[{"role": "user", "content": content}],
+        )
         text = "\n".join(b.text for b in response.content if b.type == "text")
         return text, response.usage.input_tokens, response.usage.output_tokens
+
+
+class BedrockProvider:
+    """Claude via Amazon Bedrock, using the Converse API.
+
+    Two reasons to prefer this over the direct Anthropic API in AWS:
+
+      - Credentials come from the IAM task role via boto3's default chain.
+        No API key is stored, rotated, or leaked into a container layer.
+      - Traffic stays inside AWS. With a VPC endpoint it never touches the
+        public internet, which is the difference between "we call an
+        external LLM vendor" and "we call an AWS service" in a security
+        review.
+
+    Converse gives one message shape across model families, so switching
+    models is a config change rather than a code change.
+    """
+
+    def __init__(
+        self,
+        model_id: Optional[str] = None,
+        region: Optional[str] = None,
+    ):
+        import boto3
+        from botocore.config import Config
+
+        self.name = model_id or settings.generation_model or settings.bedrock_model_id
+        self.region = region or settings.aws_region
+
+        self._client = boto3.client(
+            "bedrock-runtime",
+            region_name=self.region,
+            config=Config(
+                retries={"max_attempts": 3, "mode": "adaptive"},
+                read_timeout=120,
+                connect_timeout=10,
+            ),
+        )
+        logger.info("bedrock_provider_ready", model=self.name, region=self.region)
+
+    # ------------------------------------------------------------
+
+    @staticmethod
+    def _to_converse_content(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Translate provider-neutral blocks into Converse format.
+
+        Converse takes RAW IMAGE BYTES, not base64 — unlike the Anthropic
+        Messages API. The context builder emits base64, so decode here
+        rather than pushing the difference upstream.
+        """
+        import base64
+
+        out: list[dict[str, Any]] = []
+        for block in content:
+            if block["type"] == "text":
+                out.append({"text": block["text"]})
+                continue
+
+            source = block["source"]
+            media_type = source.get("media_type", "image/png")
+            image_format = media_type.split("/")[-1].lower()
+            if image_format == "jpg":
+                image_format = "jpeg"
+
+            out.append(
+                {
+                    "image": {
+                        "format": image_format,
+                        "source": {"bytes": base64.b64decode(source["data"])},
+                    }
+                }
+            )
+        return out
+
+    def complete(
+        self, system: str, content: list[dict[str, Any]], max_tokens: int = 1500
+    ) -> tuple[str, int, int]:
+        from botocore.exceptions import ClientError
+
+        try:
+            response = self._client.converse(
+                modelId=self.name,
+                system=[{"text": system}],
+                messages=[
+                    {"role": "user", "content": self._to_converse_content(content)}
+                ],
+                inferenceConfig={
+                    "maxTokens": max_tokens,
+                    # Near-deterministic: this is extraction, not prose.
+                    "temperature": 0.1,
+                },
+            )
+
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            message = str(exc)
+
+            # The most common Bedrock setup failure, with an unhelpful
+            # default message. Newer Claude models are only reachable
+            # through a cross-region inference profile; the bare model ID
+            # is rejected.
+            if "on-demand throughput isn" in message or "inference profile" in message:
+                raise RuntimeError(
+                    f"Bedrock rejected model id '{self.name}'. Newer Claude models "
+                    f"require a cross-region inference profile, not the base model "
+                    f"id — prefix it with your geography, e.g. "
+                    f"'us.{self.name}' or 'global.{self.name}'. "
+                    f"List valid ids with: aws bedrock list-inference-profiles "
+                    f"--region {self.region}"
+                ) from exc
+
+            if code == "AccessDeniedException":
+                raise RuntimeError(
+                    f"Bedrock access denied for '{self.name}' in {self.region}. "
+                    f"Check that (1) model access is enabled in the Bedrock console, "
+                    f"and (2) the task role allows bedrock:InvokeModel on this model."
+                ) from exc
+
+            raise
+
+        text = "\n".join(
+            block["text"]
+            for block in response["output"]["message"]["content"]
+            if "text" in block
+        )
+        usage = response.get("usage", {})
+        return text, usage.get("inputTokens", 0), usage.get("outputTokens", 0)
 
 
 class OpenAIProvider:
@@ -200,26 +321,60 @@ class EchoProvider:
 
 
 def build_provider(offline: bool = False) -> LLMProvider:
-    """Pick a provider from config, falling back to the offline stub."""
+    """Pick a provider from config, falling back to the offline stub.
+
+    Bedrock is preferred when LLM_PROVIDER=bedrock or when no API key is
+    present but AWS credentials are — which is exactly the state of a
+    container running with an IAM task role.
+    """
     if offline:
         return EchoProvider()
 
+    provider = (settings.llm_provider or "").lower()
     model = (settings.generation_model or "").lower()
+
     try:
+        if provider == "bedrock":
+            return BedrockProvider()
+        if provider == "anthropic":
+            return AnthropicProvider()
+        if provider == "openai":
+            return OpenAIProvider()
+
+        # Auto-detect. An IAM role and no API key means Bedrock.
+        if not settings.llm_api_key and _has_aws_credentials():
+            logger.info("provider_autodetected", provider="bedrock")
+            return BedrockProvider()
         if "claude" in model:
             return AnthropicProvider()
         if "gpt" in model or "o1" in model or "o3" in model:
             return OpenAIProvider()
         if settings.llm_api_key:
             return AnthropicProvider()
+
     except Exception as exc:
-        logger.warning("llm_provider_unavailable", model=model, error=str(exc))
+        logger.warning("llm_provider_unavailable", provider=provider, error=str(exc))
 
     logger.warning(
         "using_echo_provider",
-        note="set GENERATION_MODEL and LLM_API_KEY for real generation",
+        note="set LLM_PROVIDER=bedrock with an IAM role, or GENERATION_MODEL + LLM_API_KEY",
     )
     return EchoProvider()
+
+
+def _has_aws_credentials() -> bool:
+    """Whether boto3 can resolve credentials from any source in its chain.
+
+    Covers the ECS task role, EC2 instance profile, SSO, and a local
+    profile — without caring which, which is the point of using the
+    default chain rather than passing keys.
+    """
+    try:
+        import boto3
+
+        return boto3.Session().get_credentials() is not None
+    except Exception:
+        return False
 
 
 # ------------------------------------------------------------

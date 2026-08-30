@@ -101,23 +101,36 @@ class CustomLogger:
         if _CONFIGURED:
             return
 
-        self.log_dir.mkdir(parents=True, exist_ok=True)
+        # File logging is best-effort. In a container the log directory
+        # may be unwritable (non-root user) and file logs are lost on
+        # exit anyway — Docker and CloudWatch capture stdout, which is
+        # where container logs belong.
+        file_logging = True
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            probe = self.log_dir / ".write_test"
+            probe.touch()
+            probe.unlink()
+        except (PermissionError, OSError):
+            file_logging = False
 
-        # One file per process, not one per instantiation.
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        _LOG_FILE_PATH = self.log_dir / f"app_{stamp}_{os.getpid()}.log"
+        _LOG_FILE_PATH = (
+            self.log_dir / f"app_{stamp}_{os.getpid()}.log" if file_logging else None
+        )
 
         numeric_level = getattr(logging, self.level, logging.INFO)
 
-        # --- File: rotating, always JSON ---
-        file_handler = logging.handlers.RotatingFileHandler(
+        # --- File: rotating, always JSON (skipped when unwritable) ---
+        file_handler = None if not file_logging else logging.handlers.RotatingFileHandler(
             _LOG_FILE_PATH,
             maxBytes=self.max_bytes,
             backupCount=self.backup_count,
             encoding="utf-8",
         )
-        file_handler.setLevel(numeric_level)
-        file_handler.setFormatter(
+        if file_handler is not None:
+            file_handler.setLevel(numeric_level)
+            file_handler.setFormatter(
             structlog.stdlib.ProcessorFormatter(
                 # dict_tracebacks belongs here, not in the shared chain: it
                 # emits a structured list that ConsoleRenderer cannot render.
@@ -156,7 +169,8 @@ class CustomLogger:
 
         root = logging.getLogger()
         root.handlers.clear()
-        root.addHandler(file_handler)
+        if file_logging:
+            root.addHandler(file_handler)
         root.addHandler(console_handler)
         root.setLevel(numeric_level)
 
