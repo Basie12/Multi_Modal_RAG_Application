@@ -78,6 +78,21 @@ class QdrantRepository:
             self._client.delete_collection(self.collection)
             exists = False
 
+        if exists:
+            # A collection's vector size is fixed at creation. Changing
+            # EMBEDDING_MODEL without recreating it leaves every query
+            # failing at 400 while health checks stay green — fail loudly
+            # here instead, at startup, where it is diagnosable.
+            info = self._client.get_collection(self.collection)
+            actual = info.config.params.vectors[DENSE].size
+            if actual != dimension:
+                raise ValueError(
+                    f"Collection '{self.collection}' was built at {actual} "
+                    f"dimensions but the configured embedder produces "
+                    f"{dimension}. Recreate the collection and re-ingest, "
+                    f"or set EMBEDDING_MODEL back to the one that built it."
+                )
+
         if not exists:
             self._client.create_collection(
                 collection_name=self.collection,
