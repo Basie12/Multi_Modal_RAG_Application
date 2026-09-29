@@ -95,7 +95,6 @@ services:
     # Shared scratch so the worker can read what the API wrote. This is a
     # LOCAL-ONLY convenience: Fargate tasks have no shared filesystem, so
     # Phase 3 replaces it with presigned S3 uploads.
-    volumes: [work_data:/tmp/work]
     depends_on:
       qdrant: {condition: service_healthy}
       postgres: {condition: service_healthy}
@@ -107,14 +106,12 @@ services:
       dockerfile: docker/Dockerfile.worker
     restart: unless-stopped
     environment: {<<: *app-env}
-    volumes: [work_data:/tmp/work]
     depends_on:
       qdrant: {condition: service_healthy}
       redis: {condition: service_healthy}
       minio-init: {condition: service_completed_successfully}
 
 volumes:
-  work_data:
   qdrant_data:
   postgres_data:
   redis_data:

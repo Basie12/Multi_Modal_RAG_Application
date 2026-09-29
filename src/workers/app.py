@@ -156,17 +156,19 @@ def _resolve_source(source_uri: str) -> Optional[Path]:
 
 
 def _download_from_s3(uri: str) -> Optional[Path]:
+    """Fetch the document from object storage to local scratch.
+
+    Routed through ObjectStore so the worker resolves the same endpoint,
+    region and credential chain as the API — MinIO locally, S3 with an
+    IAM task role in AWS, no branching in either case.
+    """
     try:
-        import boto3
-        bucket, _, key = uri[5:].partition("/")
+        from src.repositories.object_store import ObjectStore, get_object_store
+
+        _, key = ObjectStore.parse_uri(uri)
         scratch = Path(os.getenv("WORK_DIR", "/tmp/work"))
-        scratch.mkdir(parents=True, exist_ok=True)
-        local = scratch / Path(key).name
-        boto3.client("s3", endpoint_url=settings.s3_endpoint_url,
-                     region_name=settings.aws_region
-                     ).download_file(bucket, key, str(local))
-        logger.info("s3_object_downloaded", uri=uri, bytes=local.stat().st_size)
-        return local
+        return get_object_store().download(key, scratch / Path(key).name)
+
     except Exception as exc:
         logger.exception("s3_download_failed", uri=uri, error=str(exc))
         return None
