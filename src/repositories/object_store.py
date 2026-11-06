@@ -108,10 +108,17 @@ class ObjectStore:
         self.endpoint_url = endpoint_url or os.getenv("S3_ENDPOINT_URL") or None
         self.region = region or os.getenv("AWS_REGION", "us-east-1")
 
+        # S3 credentials are read separately from the default chain.
+        # Locally these are MinIO's; the chain itself must stay free for
+        # Bedrock, which needs real AWS credentials. Passing None falls
+        # back to the chain, which is what happens in AWS where the task
+        # role serves both.
         self._client = client or boto3.client(
             "s3",
             endpoint_url=self.endpoint_url,
             region_name=self.region,
+            aws_access_key_id=os.getenv("S3_ACCESS_KEY_ID") or None,
+            aws_secret_access_key=os.getenv("S3_SECRET_ACCESS_KEY") or None,
             config=Config(
                 signature_version="s3v4",
                 retries={"max_attempts": 3, "mode": "adaptive"},

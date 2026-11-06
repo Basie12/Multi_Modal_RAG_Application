@@ -307,7 +307,7 @@ class IngestionPipeline:
 if __name__ == "__main__":
     pipeline = IngestionPipeline()
     result = pipeline.ingest(
-        settings.data_dir / "Client_Contracts_Policies_and_Incident_Records.pdf"
+        settings.data_dir / "NASA_SpaceX_COTS_Space_Act_Agreement.pdf"
     )
     print()
     print(result.summary())

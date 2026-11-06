@@ -64,7 +64,9 @@ class CitationReport(BaseModel):
     def coverage(self) -> float:
         """Share of factual sentences carrying a citation."""
         if not self.total_sentences:
-            return 0.0
+            # A pure refusal makes no factual claim, so nothing is
+            # uncited. Scoring that 0.0 penalised honest abstention.
+            return 1.0
         cited = self.total_sentences - len(self.uncited_sentences)
         return cited / self.total_sentences
 
@@ -120,10 +122,23 @@ def _is_factual(sentence: str) -> bool:
     lowered = stripped.lower()
     non_factual_openers = (
         "i don't", "i do not", "i cannot", "i can't",
-        "the documents do not", "no information", "based on the",
+        "the documents do not", "the documents don't",
+        "the sources do not", "the sources don't",
+        "the provided sources", "no information", "based on the",
         "in summary", "to summarize", "note that", "however,",
     )
-    return not lowered.startswith(non_factual_openers)
+    if lowered.startswith(non_factual_openers):
+        return False
+
+    # A refusal is not a factual claim, so it needs no citation. Scoring
+    # it as uncited penalizes exactly the behaviour the abstention path
+    # exists to produce.
+    refusal_markers = (
+        "do not contain", "don't contain", "is not present",
+        "are not present", "not specified in", "not found in",
+        "does not specify", "cannot be determined",
+    )
+    return not any(marker in lowered for marker in refusal_markers)
 
 
 def verify(answer: str, citations: list[Citation]) -> CitationReport:
@@ -134,8 +149,16 @@ def verify(answer: str, citations: list[Citation]) -> CitationReport:
     hallucinated = [m for m in used if m not in valid]
 
     sentences = [s for s in SENTENCE_SPLIT.split(answer.strip()) if s.strip()]
-    factual = [s for s in sentences if _is_factual(s)]
-    uncited = [s for s in factual if not CITATION_MARKER.search(s)]
+    # A sentence carrying a citation always counts, and is never tested
+    # for refusal wording — otherwise a sentence that cites a source AND
+    # notes a gap ("... [1] — but no clause specifies X") is discarded.
+    factual, uncited = [], []
+    for sentence in sentences:
+        if CITATION_MARKER.search(sentence):
+            factual.append(sentence)
+        elif _is_factual(sentence):
+            factual.append(sentence)
+            uncited.append(sentence)
 
     return CitationReport(
         citations=[c for c in citations if c.marker in used],

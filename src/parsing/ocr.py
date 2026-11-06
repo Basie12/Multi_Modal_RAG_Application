@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 src/parsing/ocr.py
 
@@ -22,7 +21,6 @@ from config.settings import settings
 from logger.custom_logger import CustomLogger
 
 logger = CustomLogger().get_logger(__name__)
-
 
 class OcrRunner:
     """Runs Tesseract, and decides when not to."""
