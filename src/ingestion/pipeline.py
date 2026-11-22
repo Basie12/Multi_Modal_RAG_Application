@@ -306,7 +306,7 @@ class IngestionPipeline:
 
 if __name__ == "__main__":
     pipeline = IngestionPipeline()
-    # The demo corpus: every PDF in data/ (COTS 2006 scan + CCSC2 2023).
+    # The demo corpus: every PDF in data/ (CSP 2022 + CCSC2 2023).
     for result in pipeline.ingest_directory(settings.data_dir):
         print()
         print(result.summary())
