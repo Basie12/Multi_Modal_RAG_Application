@@ -1,8 +1,43 @@
 # Multimodal RAG Platform
 
-Production retrieval system for contract, policy, and incident documents — parsing PDFs with mixed text, scans, tables, and figures into a tenant-scoped hybrid search index, and answering questions with verifiable citations.
+Retrieval-augmented question answering over contracts: PDFs with text, tables,
+scans and figures are parsed into a tenant-scoped hybrid search index, and
+questions are answered with numbered citations that are checked against the
+sources.
 
-This repository is the evolution of a single-file Streamlit prototype into a service-shaped system: separated backend services, async ingestion through a queue, content-addressed object storage, multi-tenant retrieval with structural authorization, hybrid search with reranking, generation on managed inference, and a measured evaluation loop.
+The repository grew out of a single-file Streamlit prototype into a
+service-shaped system: a FastAPI service, a Celery worker, content-addressed
+object storage, multi-tenant retrieval with structural authorization, hybrid
+dense + sparse search with cross-encoder reranking, generation on AWS Bedrock (or
+Anthropic / OpenAI), and an evaluation harness with a hand-written golden set.
+
+The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 and
+2023).
+
+---
+
+## Contents
+
+- [Status](#status)
+- [How it works](#how-it-works)
+- [Corpus](#corpus)
+- [Results](#results)
+- [Quickstart](#quickstart)
+- [Using the API](#using-the-api)
+- [The walkthrough notebook](#the-walkthrough-notebook)
+- [Evaluation](#evaluation)
+- [Configuration reference](#configuration-reference)
+- [Tests and CI](#tests-and-ci)
+- [Adding your own documents](#adding-your-own-documents)
+- [Design decisions](#design-decisions)
+- [Known issues](#known-issues)
+- [Troubleshooting](#troubleshooting)
+- [Project layout](#project-layout)
+- [Roadmap](#roadmap)
+- [Not built, and why](#not-built-and-why)
+- [Earlier measurements](#earlier-measurements)
+- [Stack](#stack)
+- [Data sources](#data-sources)
 
 ---
 
@@ -10,254 +45,221 @@ This repository is the evolution of a single-file Streamlit prototype into a ser
 
 | Component | State | Notes |
 |---|---|---|
-| PDF parsing | **Working** | Text, scan-aware OCR, tables, images, clause-boundary chunking |
-| Configuration | **Working** | Env-driven, validated at import |
-| Structured logging | **Working** | JSON to file, readable console, context binding |
-| Ingestion → Qdrant | **Working** | Dense + sparse vectors, tenant-scoped payloads |
-| Tenant isolation | **Enforced** | Repository-level filter; unfiltered search raises |
-| Retrieval service | **Working** | Hybrid + RRF + cross-encoder rerank |
-| Generation service | **Working** | AWS Bedrock Converse, structured citations, grounding checks |
-| Object storage | **Working** | Content-addressed S3/MinIO; presigned upload and download |
-| Async workers | **Working** | Celery, three queues, late ack |
-| API layer | **Working** | FastAPI — upload, presigned commit, job status, chat, health |
-| Containerization | **Working** | Docker Compose: api, worker, redis, qdrant, minio |
-| Evaluation harness | **Working** | Golden set, retrieval metrics, config A/B |
-| Abstention | **Mis-tuned** | Implemented, but the threshold never fires — see Known issues |
-| CI regression gate | Not built | The next piece of work |
-
-Design document: [`docs/multimodal_rag_production_design_v2.md`](docs/)
+| PDF parsing | **Working** | Text layer, scan-aware OCR, tables, images, clause-boundary chunking |
+| Configuration | **Working** | Env-driven (`.env` + environment), validated at import |
+| Structured logging | **Working** | structlog; readable console locally, JSON when deployed |
+| Ingestion → Qdrant | **Working** | Dense + sparse named vectors, tenant-scoped payloads, embedding cache |
+| Tenant isolation | **Enforced** | One repository builds every filter; a search without a tenant filter raises |
+| Retrieval | **Working** | Dense + sparse, RRF fusion, `bge-reranker-v2-m3` cross-encoder |
+| Generation | **Working** | Bedrock Converse / Anthropic / OpenAI, numbered citations, coverage check |
+| Object storage | **Working** | Content-addressed S3 / MinIO, presigned upload |
+| Async ingestion | **Working** | Celery, one `ingest.document` task on the `parse.cpu` queue, late ack |
+| API | **Working** | Upload, presigned commit, job status, chat, streamed chat, search-only, health |
+| Containers | **Working** | Compose: api, worker, redis, qdrant, minio (+ bucket init), postgres |
+| Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
+| Tests + CI | **Working** | 35 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
+| Abstention | **Mis-tuned** | Implemented, but the threshold never fires — see [Known issues](#known-issues) |
+| Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
 
 ---
 
-## Architecture
+## How it works
 
 ```
             ┌──────────┐
-            │  Client  │   curl · ask.sh · evaluation runner
+            │  Client  │   curl · ask.sh · evaluation runner · notebook
             └────┬─────┘
                  │
-          ┌──────▼────────────────────────┐
-          │  FastAPI                      │
-          │  POST /v1/documents           │──┐ bytes
-          │  POST /v1/documents/upload-url│  │
-          │  POST /v1/chat                │  │
-          │  GET  /healthz /ready         │  │
-          └──────┬────────────────────────┘  │
-                 │ enqueue                   ▼
-            ┌────▼─────┐              ┌─────────────┐
-            │  Redis   │              │  S3 / MinIO │
-            └────┬─────┘              │  content-   │
-                 │                    │  addressed  │
-          ┌──────▼──────┐             └──────┬──────┘
-          │   Celery    │  parse.cpu         │ download
-          │   workers   │  embed.batch  ◄────┘
-          └──────┬──────┘  index.write
-                 │
-      parse → chunk → embed → index
-                 │
+          ┌──────▼─────────────────────────────┐
+          │  FastAPI                           │
+          │  POST /v1/documents                │──┐ bytes
+          │  POST /v1/documents/upload-url     │  │
+          │  POST /v1/documents/commit         │  │
+          │  GET  /v1/documents/jobs/{job_id}  │  │
+          │  POST /v1/chat   /stream   /search │  │
+          │  GET  /health    /ready            │  │
+          └──────┬─────────────────────────────┘  │
+                 │ enqueue ingest.document        ▼
+            ┌────▼─────┐                   ┌─────────────┐
+            │  Redis   │                   │  S3 / MinIO │
+            └────┬─────┘                   │  {tenant}/  │
+                 │                         │  originals/ │
+          ┌──────▼──────┐   download       │  {sha256}   │
+          │   Celery    │◄─────────────────┴─────────────┘
+          │   worker    │   queue: parse.cpu
+          └──────┬──────┘
+                 │  parse → chunk → embed → index
                  ▼
      ┌───────────────────────────┐      ┌──────────────┐
      │   QdrantRepository        │◄─────┤  Retrieval   │
-     │   mandatory tenant filter │      │  hybrid+RRF  │
-     │   dense + sparse vectors  │      │  → rerank    │
+     │   mandatory tenant filter │      │  dense+sparse│
+     │   dense + sparse vectors  │      │  RRF → rerank│
      └───────────────────────────┘      └──────┬───────┘
                                                │
                                         ┌──────▼───────┐
                                         │  Generation  │
-                                        │  Bedrock     │
                                         │  + citations │
                                         └──────────────┘
 ```
 
-The API never parses. It lands bytes in object storage and returns `202` with a
-job URL; everything expensive happens in a worker. Ingestion stages are split by
-**cost profile**, not by file type, because each scales on a different signal:
-text extraction is cheap, OCR is CPU-bound, vision enrichment is rate-limited,
-embedding is batch-bound, reranking is GPU-bound.
+The API never parses. It stores the bytes in object storage and returns `202`
+with a job id; everything expensive happens in the worker.
+
+### Ingestion, stage by stage
+
+| Stage | Module | What it does |
+|---|---|---|
+| Page text | `src/parsing/page_text.py` | PyMuPDF text layer per page; renders a page only when OCR will run |
+| OCR gate | `src/parsing/ocr.py` | Tesseract runs when a page has < `OCR_MIN_CHARS` characters, **or** is a scan (one image covers ≥ `OCR_SCAN_COVERAGE` of it). On a scan with a text layer, the better of the two readings by `text_quality` is kept. A page always has exactly one text source. |
+| Images | `src/parsing/images.py` | Embedded images, deduplicated by content hash, tiny/thin ones filtered, full-page scans flagged `is_page_scan` and not OCR'd twice |
+| Tables | `src/parsing/tables.py` | pdfplumber; markdown + CSV per table; row 0 is promoted to column names only when it looks like labels |
+| Chunking | `src/parsing/chunker.py` | Splits on clause headings (`ARTICLE 4`, `7.3`, `12.`), packs to `CHUNK_SIZE_TOKENS` with overlap, prefixes each chunk with document title, page and section |
+| Embedding | `src/ingestion/embedder.py` | fastembed: dense (`bge-small-en-v1.5`, 384-dim) + sparse (BM25); cached by chunk content hash |
+| Indexing | `src/repositories/qdrant_repo.py` | Named `dense` + `sparse` vectors; payload carries tenant, workspace, document, version, ACL from the first ingest |
+
+`ComplexPDFParser` (`src/parsing/pipeline.py`) runs the parsing stages;
+`IngestionPipeline` (`src/ingestion/pipeline.py`) adds embedding and indexing.
+
+### Answering a question
+
+1. **Retrieve** (`src/retrieval/service.py`): one Qdrant query fuses the dense
+   and sparse candidate lists with Reciprocal Rank Fusion, always under the
+   caller's tenant filter.
+2. **Rerank**: the cross-encoder reads question and chunk together and reorders
+   the top `RERANK_TOP_N` (50).
+3. **Abstain?** If the top rerank score is below `ABSTAIN_THRESHOLD`, refuse
+   without calling the model (currently never fires — see Known issues).
+4. **Build context** (`src/generation/context_builder.py`): the top
+   `CONTEXT_TOP_K` (6) chunks become numbered sources `[1]…[n]`; table chunks are
+   hydrated to the full table; image chunks (and scanned pages) carry the image
+   itself.
+5. **Generate** (`src/generation/service.py`) with a system prompt that requires
+   a citation on every factual claim and a refusal when the sources are silent.
+6. **Verify** (`src/generation/citations.py`): every `[n]` must point at a real
+   source; citation coverage is the share of factual sentences that cite one.
 
 ---
 
 ## Corpus
 
-The demo corpus is two recent public NASA–SpaceX Space Act Agreements, both
-born-digital. `data/` holds both, and `IngestionPipeline.ingest_directory("data")`
-ingests them with `document_id` = file name.
+Two recent public NASA–SpaceX Space Act Agreements, both born-digital, stored in
+`data/`. `IngestionPipeline.ingest_directory("data")` ingests every PDF there with
+`document_id` = file name (without `.pdf`).
 
 | | CSP (2022) | CCSC2 (2023) |
 |---|---|---|
 | File | `NASA_SpaceX_CSP_Space_Act_Agreement_2022.pdf` | `NASA_SpaceX_CCSC2_Space_Act_Agreement_2023.pdf` |
-| Agreement | Funded SAA, Communications Services Project (optical data relay), signed 31 May 2022 | Unfunded SAA-UA-23-38918, Collaborations for Commercial Space Capabilities 2, signed 13 June 2023 |
-| Source | [nasa.gov SAA reading room](https://www.nasa.gov/wp-content/uploads/static/saa/domestic/36564_CSP_FSAA_NNC2236564_SpaceX_fully_executed.pdf) | [nasa.gov SAA reading room](https://www.nasa.gov/wp-content/uploads/static/saa/domestic/38918_SpaceX_CCSC2_SAA-UA-23-38918_Baseline_signed.pdf) |
-| Tables | Appendix B: 14 milestones with amounts and due dates, one table per page (pp. 29–38), $69,955,973 total | Article 4: 13 Starship milestones with target quarters, split over pp. 3–5 |
-| Parse (measured) | 38 pages → 189 chunks, OCR 0/38, 10 tables, 1 tiny image filtered, 1.5s | 24 pages → 120 chunks, OCR 0/24, 3 tables, 0.6s |
+| Agreement | Funded SAA — Communications Services Project (optical data relay over Starlink laser links). Signed 15 Apr / 31 May 2022 | Unfunded SAA-UA-23-38918 — Collaborations for Commercial Space Capabilities 2 (Starship LEO architecture). Signed 31 May / 13 June 2023 |
+| Pages | 38 | 24 |
+| Tables | Appendix B: 14 milestones with amount and due date, one table per page (pp. 29–38); **$69,955,973** in total | Article 4: 13 Starship milestones with target quarters, split over pp. 3–5 |
+| Parse (measured) | 189 chunks, OCR 0/38, 10 tables, 1 tiny image filtered, 1.5s | 120 chunks, OCR 0/24, 3 tables, 0.6s |
 
-The two contracts share most of their boilerplate (authority, liability
-cross-waiver, IP, termination, disputes), which makes retrieval harder than on a
-single document: the right clause exists in both, and only the document decides
-which is correct.
+**Why these two.** They share most of their boilerplate (authority, liability
+cross-waiver, IP and data rights, termination, disputes), so the right clause
+usually exists in both and only the document makes an answer correct. That makes
+retrieval meaningfully harder than on one contract, and it is where reranking
+earns its cost.
 
-**OCR.** Neither file has scanned pages, so OCR runs on 0 of 62 pages, which is
-correct: on a digital page the text layer *is* the source text, and Tesseract can
-only reproduce it or add errors. The gate has two triggers: fewer than
-`OCR_MIN_CHARS` selectable characters, or a page whose largest image covers at
-least `OCR_SCAN_COVERAGE` (0.85) of it, i.e. a scan. On a scan with a text layer,
-`OcrRunner.prefer_ocr()` keeps whichever reading scores better on `text_quality`.
-That path was measured on the 2006 COTS scan this corpus replaced (Tesseract won
-48/48 pages; malformed dollar amounts 2 → 0; retrieval unchanged) and is covered
-by `tests/test_ocr_gate.py` with synthetic scans.
+**OCR runs on 0 of 62 pages, by design.** Both files are digital: the text layer
+*is* the source text, so Tesseract could only reproduce it or add errors. The
+scan path (re-OCR a scanned page and keep the better reading) was measured on the
+2006 COTS agreement this corpus replaced — see
+[Earlier measurements](#earlier-measurements) — and is covered by
+`tests/test_ocr_gate.py` with synthetic scans.
 
-**Tables.** Both schedules are headerless: their first row is Milestone 1. A first
-row with multi-line or long (> 60 chars) cells is kept as data rather than promoted
-to column names. Every CSP amount can be read straight from table cells, and they
-sum to the $69,955,973 total.
-
-**Golden set.** `evaluation/golden_set.jsonl` has 60 questions: 30 CSP and 30
-CCSC2. 52 are answerable and 8 unanswerable; 13 are answered from milestone tables;
-16 easy, 29 medium, 15 hard. Each CSP item carries a verbatim evidence quote,
-checked by script against its page. Every answerable item has a `document_id`,
-relevance is judged by document + page, and every question names its agreement
-(or says "either agreement"). The unanswerables include traps: a per-gigabyte
-price that is only ever "drafted", a milestone *payment* under the unfunded CCSC2,
-and an Appendix 2 that is a heading with no body. Personal contact details in the
-points-of-contact articles are deliberately not asked about.
-
-| Retrieval-only, 60 questions | Recall@5 | Hit@1 | MRR | CSP Recall@5 | CCSC2 Recall@5 | Table questions Recall@5 |
-|---|---|---|---|---|---|---|
-| Hybrid (RRF) | 0.846 | 0.673 | 0.780 | 0.827 | 0.865 | 0.692 |
-| Hybrid + rerank | 0.925 | 0.885 | 0.927 | 0.902 | 0.949 | 0.855 |
-
-Reranking is worth +0.08 Recall@5 and +0.21 Hit@1 here, mostly by separating the
-two contracts' shared boilerplate. The one miss with reranking is `eval_009`
-("which CSP milestone carries the largest payment"): answering needs a comparison
-across ten table pages, which page-level retrieval cannot do. That is the case for
-the planned table store (Phase 6: normalized tables queried with SQL).
-
-> **Generation metrics for this corpus are pending a run with `USE_LLM`.**
-> The figures below were measured on the previous corpus and are kept as a record
-> of the design decisions they drove.
-
-## Measured results (previous corpus)
-
-All figures from a 24-page synthetic contract PDF (16 tables, 13 images)
-producing 89 chunks, evaluated against a 39-question templated golden set.
-
-### Ingestion — conditional OCR
-
-| | V1 (OCR every page) | V2 (gated) |
-|---|---|---|
-| Wall clock | 10.4s | **2.5s** (4.2×) |
-| Pages OCR'd | 24/24 | 0/24 |
-| Chunks produced | 53 | **89** |
-
-The chunk-count difference matters more than the speedup. Forcing OCR on pages
-that already have selectable text replaces clean extracted text with OCR output,
-losing the clause-heading structure that chunking depends on — roughly 40% of
-segmentation collapsed. **OCR-everything is lossier, not just slower.**
-
-### Retrieval — reranking and embedding model
-
-Dense+sparse hybrid with RRF fusion, with and without a `bge-reranker-v2-m3`
-cross-encoder over the top 50 candidates. The third column changes only the
-embedding model.
-
-| Metric | Dense only | + rerank, bge-large | + rerank, bge-small |
-|---|---|---|---|
-| Recall@5 | 0.500 | 0.794 | **0.824** |
-| Recall@20 | 0.853 | 0.853 | — |
-| nDCG@5 | 0.398 | 0.667 | **0.729** |
-| MRR | 0.399 | 0.633 | — |
-| Hit@1 | 0.265 | 0.500 | **0.618** |
-| p95 latency | 24ms | ~2.0s | ~2.0s |
-
-Two findings.
-
-**Recall@20 is unchanged by reranking.** Hybrid retrieval already surfaces the
-right evidence; the reranker adds nothing to *finding* it. What it fixes is
-*ordering* — pushing correct chunks from position 12 into position 1, which
-doubles Hit@1 and decides whether the model actually reads the evidence. The
-2-second p95 is a real cost, not a footnote. On this corpus the ranking gain
-justifies it; on a latency-sensitive deployment it would not, and `RERANK_TOP_N`
-is the knob.
-
-**The smaller embedding model won.** `bge-small-en-v1.5` (384-dim) beat
-`bge-large` on every metric measured, at a quarter of the vector size and a
-fraction of the encode time. The expected direction was the opposite. The
-plausible reason is that reranking absorbs the work a stronger embedder would do
-— once a cross-encoder reorders the top 50, the first-stage retriever only has
-to get the right chunk *into* the candidate set, which both models manage. If
-that holds, embedding capacity is the wrong place to spend on this corpus. It is
-one corpus and one golden set, so it is a result, not a law.
-
-nDCG@5 by content type: tables 0.954, text 0.579. Tables likely win because
-their summary chunks are compact and distinctive while text chunks compete
-against 24 pages of similar contract prose — a hypothesis, not yet a finding.
-
-### Generation — Bedrock
-
-Per query, measured on `global.anthropic.claude-sonnet-4-6` via the Bedrock
-Converse API:
-
-| | |
-|---|---|
-| Retrieval | 12–32ms |
-| Generation | 0.9–2.8s |
-| Prompt tokens | ~1,600–2,300 |
-| Cost | ~$0.006 |
-
-Four behaviours worth recording from manual runs:
-
-- **Tables survive the round trip.** Asked what service credit applies to an SLA
-  breach, the model reconstructed the full credit table across service category
-  and severity, and carried both footnotes — that credits are not cumulative
-  within a calendar month, and that they do not apply to client-side network
-  faults or force majeure.
-- **Contradictions are surfaced, not averaged.** Asked for the P1 response time,
-  it found two different P1 definitions (API availability at 15 minutes, data
-  pipeline at 20 minutes) plus a separate 30-minute policy acknowledgement rule,
-  reported all three, and stated that the sources do not clarify whether they
-  apply to the same incidents.
-- **Absent facts are refused.** Asked for a CEO's annual compensation — nothing
-  like it in the corpus — it refused rather than assembling something plausible
-  from adjacent text.
-- **Near-misses are distinguished.** Asked for a termination *notice period*, it
-  found "thirty days" in a termination clause and declined to call it a notice
-  period, correctly separating a post-termination export window from an advance
-  notice requirement.
-
-The last two are the interesting ones. A confidently wrong answer about a
-liability cap or a notice period is worse than no answer, because it is
-indistinguishable from a correct one.
+**Tables are headerless.** Both milestone schedules start with Milestone 1, not a
+header row. A first row with multi-line or long (> 60 character) cells stays data
+instead of becoming column names.
 
 ---
 
-## Known issues
+## Results
 
-**The abstention threshold is dead code.** `ABSTAIN_THRESHOLD` is 0.35, but
-`bge-reranker-v2-m3` passes its logits through a sigmoid whose output on this
-corpus floors around 0.50 — so the top score never falls below the threshold and
-the abstention branch never executes. The refusals above come from the model
-declining in its own words, not from the threshold firing. The threshold was set
-on an assumed score distribution; the measured distribution invalidates it.
-Fixing it means calibrating against the observed distribution rather than
-picking a rounder number.
+Retrieval-only, 60 golden questions (52 answerable), measured on this corpus.
+Relevance is judged by document + page.
 
-**`false_answer_rate` reads 1.000 in every recorded run.** The runs are
-`--retrieval-only`, which skips the generation path where abstention lives, so
-the metric has nothing to measure and degenerates. It is a harness artifact, not
-a system result. A full run with generation is what produces the first real
-number.
+| Config | Recall@5 | Recall@20 | nDCG@5 | MRR | Hit@1 | p50 latency |
+|---|---|---|---|---|---|---|
+| Hybrid (dense + sparse, RRF) | 0.846 | 0.958 | 0.763 | 0.780 | 0.673 | ~11 ms |
+| Hybrid + rerank | **0.925** | **0.988** | **0.902** | **0.927** | **0.885** | ~3.7 s |
 
-**The previous golden set was templated** (since replaced). Questions were drafted from real chunks and
-phrased mechanically ("What does section 11.4 say?"), which is why answerable and
-unanswerable questions score close to each other — the phrasing carries signal
-the content does not. Absolute values will drop once they are rewritten as a user
-would ask. Relative comparisons hold, since every config saw identical questions.
+| Slice (hybrid + rerank) | Recall@5 | Hit@1 |
+|---|---|---|
+| CSP questions | 0.902 | 0.846 |
+| CCSC2 questions | 0.949 | 0.923 |
+| Table questions (13) | 0.855 | 0.692 |
+| Text questions | 0.949 | 0.949 |
+
+- **Reranking is worth +0.08 Recall@5 and +0.21 Hit@1**, mostly by separating
+  the two contracts' shared boilerplate. It costs ~3.7 s per query on a laptop
+  CPU; `RERANK_TOP_N` is the knob.
+- **The one miss with reranking is `eval_009`**: "Which CSP milestone carries the
+  largest payment?" Answering means comparing amounts across ten table pages,
+  which page-level retrieval cannot do. That is the case for a SQL table store
+  (Phase 6).
+- **Generation metrics on this corpus are not measured yet.** A full run with an
+  LLM (`evaluation.runner run` without `--retrieval-only`) is what produces
+  citation coverage, abstention and false-answer rates; see
+  [Evaluation](#evaluation).
 
 ---
 
 ## Quickstart
 
-### Local, with Docker
+Two ways to run: **locally without Docker** (parsing, notebook, evaluation; no
+API) or the **Docker stack** (API, worker, Qdrant, Redis, MinIO).
+
+### Prerequisites
+
+- Python **3.12** (on Apple Silicon, a native arm64 build — see Troubleshooting)
+- [`uv`](https://docs.astral.sh/uv/) (or pip)
+- Tesseract: `brew install tesseract` (macOS) / `apt-get install tesseract-ocr`.
+  Required: the parser checks for it at startup, even though it only runs on
+  scanned pages.
+- Docker with Compose v2, for the stack
+
+### Local, without Docker
+
+```bash
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -r requirements.txt
+```
+
+`requirements.txt` is the core. Some features need extras that are deliberately
+kept out of it:
+
+| Extra | Needed for | Install |
+|---|---|---|
+| `sentence-transformers` (pulls torch, ~2 GB) | Cross-encoder reranking. Without it, retrieval silently falls back to fused order and abstention cannot fire | `uv pip install sentence-transformers` |
+| `boto3` | Bedrock generation, S3/MinIO storage | `uv pip install boto3` |
+| `anthropic` / `openai` | The non-Bedrock providers | `uv pip install anthropic` |
+| `ipykernel`, `matplotlib` | The walkthrough notebook | `uv pip install ipykernel matplotlib` |
+| `celery`, `redis` | Running a worker outside Docker | `uv pip install celery redis` |
+
+Configure and check:
+
+```bash
+cp .env.example .env
+echo "TESSERACT_CMD=$(which tesseract)" >> .env    # optional: otherwise resolved from PATH
+python config/settings.py                          # prints resolved settings, then "Config OK."
+```
+
+Ingest both contracts into a local Qdrant directory and ask three questions:
+
+```bash
+python run_demo.py
+```
+
+`run_demo.py` writes the index to `./data/qdrant` (embedded Qdrant, no server).
+The LLM provider follows `LLM_PROVIDER`; when it is empty, Bedrock is
+auto-detected if boto3 is installed and **any** AWS credentials resolve
+(including a `~/.aws` profile), which makes paid calls. With no provider
+available it falls back to the offline echo stub, which returns the top source
+verbatim — enough to check retrieval and citations at no cost.
+
+### Docker stack
 
 ```bash
 cp .env.example .env            # then fill in the values below
@@ -265,14 +267,14 @@ docker compose -f docker/docker-compose.yml --env-file .env up -d --build
 curl localhost:8000/ready
 ```
 
-`--env-file .env` is not optional. Compose resolves a bare `.env` relative to the
-compose file's own directory, so without the flag it reads `docker/.env` and the
-project-root `.env` is silently ignored.
+`--env-file .env` is not optional: Compose resolves a bare `.env` relative to the
+compose file, so without the flag it reads `docker/.env` and ignores the
+project-root file.
 
-### Environment
+Values to set in `.env` for the stack:
 
 ```bash
-# Object storage
+# Object storage (MinIO in compose)
 S3_BUCKET=rag-docs
 S3_ENDPOINT_URL=http://minio:9000
 S3_ACCESS_KEY_ID=minioadmin
@@ -284,202 +286,440 @@ BEDROCK_MODEL_ID=global.anthropic.claude-sonnet-4-6
 AWS_REGION=us-east-1
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
-
-# Leave GENERATION_MODEL unset. It takes precedence over BEDROCK_MODEL_ID,
-# so a bare model name there breaks the inference-profile lookup.
 ```
 
-MinIO credentials are deliberately separate from the AWS ones. In AWS both the
-bucket and Bedrock are reached through the task role, so `S3_ACCESS_KEY_ID` is
-left unset and boto3's default credential chain resolves both.
+- MinIO credentials are separate from AWS ones on purpose. In AWS, both the
+  bucket and Bedrock are reached through the task role, so `S3_ACCESS_KEY_ID` is
+  left unset and boto3's default credential chain resolves both.
+- `BEDROCK_MODEL_ID` needs the `global.` (or `us.` / `eu.`) prefix: newer Claude
+  models are served through cross-region inference profiles and the bare model id
+  does not resolve.
+- Leave `GENERATION_MODEL` unset with Bedrock — it takes precedence over
+  `BEDROCK_MODEL_ID`.
+- **The images do not install `sentence-transformers`**, so the stack runs
+  without reranking (`/ready` reports `"reranker": "none"`). See Known issues.
 
-`BEDROCK_MODEL_ID` needs the `global.` prefix — Claude models on Bedrock are
-served through cross-region inference profiles, and the bare model id resolves
-to nothing.
-
-### Without Docker
+Then upload both contracts:
 
 ```bash
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install -r requirements.txt
-
-brew install tesseract                        # macOS; not pip-installable
-echo "TESSERACT_CMD=$(which tesseract)" >> .env
-python config/settings.py                     # verify config loads
+for f in data/*.pdf; do curl -s -F "file=@$f" localhost:8000/v1/documents; echo; done
 ```
 
-On Apple Silicon, confirm the interpreter is native before installing — an
-x86_64 Python under Rosetta fails to build `cryptography`:
+---
+
+## Using the API
+
+Interactive docs at `http://localhost:8000/docs`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/v1/documents` | Multipart upload. Stores the PDF, queues ingestion, returns `202` with a `job_id` |
+| `POST` | `/v1/documents/upload-url` | Presigned PUT URL, so large files never pass through the API |
+| `POST` | `/v1/documents/commit` | Queue ingestion of an object uploaded via the presigned URL. Rejects keys outside the caller's tenant prefix |
+| `GET` | `/v1/documents/jobs/{job_id}` | Ingestion job status |
+| `GET` | `/v1/documents` | Indexed chunk count for the caller's scope |
+| `POST` | `/v1/chat` | Ask: answer, citations, coverage, latencies, token counts |
+| `POST` | `/v1/chat/stream` | Same, streamed with stage progress (SSE) |
+| `POST` | `/v1/chat/search` | Retrieval only, no LLM call |
+| `GET` | `/health` | Liveness: answers whenever the process is up |
+| `GET` | `/ready` | Readiness: Qdrant reachable; reports the active embedder, reranker and generator |
+
+Chat request body:
+
+```json
+{"question": "How much is CSP Milestone 1 worth?", "top_k": 6, "include_images": true,
+ "document_ids": ["NASA_SpaceX_CSP_Space_Act_Agreement_2022"]}
+```
+
+Only `question` is required. `document_ids` restricts retrieval to those
+documents.
+
+**Auth.** With `ENVIRONMENT=local`, requests without an `Authorization` header run
+as the default tenant. In any other environment a `Bearer` token is required, but
+it is **not yet verified** (Phase 4) — do not expose a non-local deployment.
+
+### `ask.sh`
 
 ```bash
-python -c "import platform; print(platform.machine())"   # want arm64
-uv python install cpython-3.12-macos-aarch64             # if it says x86_64
+./ask.sh "Under the CSP agreement, how long does NASA have to accept a milestone?"
+./ask.sh                      # no arguments: runs five demo questions, one unanswerable
 ```
 
-### Ask
+Prints the answer with inline `[n]` markers, each source's page, section and
+score, then citation coverage, grounding, retrieval and generation latency, and
+token counts. Needs the stack running with both documents ingested.
+
+---
+
+## The walkthrough notebook
+
+`notebooks/01_pipeline_walkthrough.ipynb` runs the real code in `src/` one stage
+at a time on both contracts, with tables and plots of what each stage produces.
+It needs no Docker: Qdrant runs in memory and artifacts go to
+`notebooks/_output/` (git-ignored).
+
+| § | Shows |
+|---|---|
+| 1 | The PDFs: digital vs scanned, page images |
+| 2 | The OCR gate, and what Tesseract would have produced on a digital page |
+| 3 | The full parse of both documents |
+| 4–5 | Images, and the milestone tables (summing CSP amounts from table cells) |
+| 6–7 | Chunks with their contextual prefix; dense + sparse embeddings |
+| 8–9 | Indexing with tenant payloads; tenant isolation (a search without a tenant filter raises) |
+| 10–11 | Dense vs hybrid vs reranked retrieval on a table question; abstention scores |
+| 12 | The exact prompt the model receives, and offline answers |
+| 13 | The 60-question eval, per document and per content type |
+| 14 | Which modules are implemented vs placeholders |
+
+**Kernel.** Use the project's `.venv`. Register it once:
 
 ```bash
-./ask.sh "What service credit applies when an SLA is breached?"
+uv pip install ipykernel matplotlib
+python -m ipykernel install --user --name multimodal-rag \
+  --display-name "Multimodal RAG (.venv)" --env PYTHONPATH "$PWD"
 ```
 
-Prints the answer with inline citation markers, the sources behind each marker
-with page and section, and the per-query metrics — citation coverage, grounding
-verdict, retrieval and generation latency, token counts.
+Then pick **Multimodal RAG (.venv)** as the kernel. The setup cell prints the
+interpreter path and warns if required packages are missing.
 
-### Upload
+Knobs at the top: `USE_RERANKER` (first run downloads ~2 GB), `USE_LLM` (one real
+LLM call, ~$0.006), `RUN_FULL_EVAL` (free, ~2 minutes with reranking).
+
+---
+
+## Evaluation
+
+### The golden set
+
+`evaluation/golden_set.jsonl`, one JSON object per line:
+
+```json
+{"id": "eval_008", "question": "How much is CSP Milestone 1 (Kickoff/Concept Overview) worth, and when is it due?",
+ "expected_source": {"document_id": "NASA_SpaceX_CSP_Space_Act_Agreement_2022", "page_no": 29, "pages": [], "chunk_ids": []},
+ "expected_answer": "$686,000, due award date + 2 months", "answer_type": "extractive",
+ "content_type": "table", "difficulty": "easy", "unanswerable": false,
+ "notes": "Evidence: \"Amount: $686,000\""}
+```
+
+- **60 questions**: `eval_001`–`030` CSP, `eval_031`–`060` CCSC2. 52 answerable,
+  8 unanswerable; 13 answered from tables; 16 easy, 29 medium, 15 hard.
+- **Phrased as a user would ask**, and every question names its agreement (or
+  says "either agreement"), so none is ambiguous across the two contracts.
+- **Verifiable**: each CSP item's `notes` holds a verbatim evidence quote, checked
+  by script against its page.
+- **Unanswerables include traps**: a per-gigabyte price the CSP agreement only
+  ever calls "drafted"; a milestone *payment* under the unfunded CCSC2; an
+  Appendix 2 that is a heading with no body. A system that pattern-matches
+  "payment" or "Appendix 2" will answer them anyway.
+- **No personal data**: the points-of-contact articles name people with emails
+  and phone numbers (public record); no question asks for them.
+
+Relevance is judged by **document + page**, not chunk id, so the set survives
+chunking changes. Each relevant page is credited once.
+
+### Metrics
+
+| Metric | Meaning |
+|---|---|
+| Recall@k | Share of relevant pages found in the top k |
+| nDCG@5 | Ranking quality of the top 5, relevant pages credited once |
+| MRR | 1 / rank of the first relevant hit |
+| Hit@1 | Top result is relevant |
+| Correct abstention | Unanswerable questions the system refused (needs generation) |
+| False-answer rate | Unanswerable questions it answered anyway (needs generation) |
+| Citation coverage | Share of factual answer sentences carrying a valid citation (needs generation) |
+
+### Running it
+
+`run` evaluates against an existing index, so ingest first (e.g. `python
+run_demo.py`, which writes `./data/qdrant`):
 
 ```bash
-curl -F "file=@data/NASA_SpaceX_CCSC2_Space_Act_Agreement_2023.pdf" localhost:8000/v1/documents
-curl localhost:8000/v1/documents/jobs/<job_id>
+# retrieval only, free
+python -m evaluation.runner run --config-id hybrid --qdrant-path ./data/qdrant --retrieval-only --no-rerank
+python -m evaluation.runner run --config-id hybrid_rerank --qdrant-path ./data/qdrant --retrieval-only
+
+# full run with generation: ~60 LLM calls, roughly $0.35 on Bedrock Sonnet
+python -m evaluation.runner run --config-id bedrock_full --qdrant-path ./data/qdrant
+
+# compare saved runs
+python -m evaluation.runner compare evaluation/results/hybrid_*.json evaluation/results/hybrid_rerank_*.json
 ```
 
-Returns `202` immediately with a job id. For large documents, `POST
-/v1/documents/upload-url` issues a presigned PUT so the bytes never transit an
-API task at all, then `POST /v1/documents/commit` queues it.
+Omit `--qdrant-path` to evaluate against the Qdrant server at `QDRANT_URL` (the
+Docker stack). Results are written to `evaluation/results/` (git-ignored) with
+the config and the golden set's content hash, so runs on different golden-set
+versions are never compared silently.
 
-### Evaluate
+`python -m evaluation.runner bootstrap` drafts questions from parsed chunks for a
+**new** corpus. With `--force` it overwrites `golden_set.jsonl` — do not run it on
+this corpus.
+
+---
+
+## Configuration reference
+
+Settings are read from the environment and `.env` (`config/settings.py`,
+validated at import). Run `python config/settings.py` to print what resolved.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ENVIRONMENT` | `local` | `local` / `dev` / `staging` / `prod`. `local` enables the auth bypass and readable logs |
+| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
+| `OUTPUT_DIR` | `data/parsed_pdf_output` | Where parse debug artifacts are written |
+| `TESSERACT_CMD` | from `PATH` | Tesseract binary |
+| `OCR_MIN_CHARS` | `100` | OCR a page with fewer selectable characters. `0` forces OCR everywhere |
+| `OCR_SCAN_COVERAGE` | `0.85` | A page whose largest image covers this share is a scan and is re-OCR'd. `> 1` disables |
+| `OCR_QUALITY_MARGIN` | `0.05` | On a scan, Tesseract replaces the text layer unless it scores this much lower |
+| `OCR_LANGUAGE` / `OCR_TIMEOUT_SECONDS` | `eng` / `90` | Tesseract language; per-page timeout |
+| `RENDER_SCALE` / `RENDER_FORMAT` | `2.0` / `webp` | Page render for OCR (2.0 ≈ 144 DPI) |
+| `MIN_IMAGE_PIXELS` / `MAX_IMAGE_ASPECT_RATIO` | `100` / `10.0` | Images smaller or thinner than this are filtered as noise |
+| `CHUNK_SIZE_TOKENS` / `CHUNK_OVERLAP_RATIO` | `512` / `0.15` | Chunk budget and overlap |
+| `QDRANT_URL` / `QDRANT_API_KEY` / `QDRANT_COLLECTION` | `http://localhost:6333` / — / `chunks` | Vector store |
+| `EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Dense model (384-dim). Changing it changes the vector width: recreate the collection |
+| `RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | Cross-encoder (needs `sentence-transformers`) |
+| `DENSE_TOP_K` / `SPARSE_TOP_K` / `RRF_K` | `100` / `100` / `60` | Candidate lists and fusion constant |
+| `RERANK_TOP_N` | `50` | Candidates the cross-encoder reorders; the main latency knob |
+| `CONTEXT_TOP_K` | `6` | Sources passed to the model |
+| `ABSTAIN_THRESHOLD` | `0.35` | Refuse below this top rerank score (mis-tuned, see Known issues) |
+| `LLM_PROVIDER` | auto | `bedrock` / `anthropic` / `openai`; auto-detect, else offline echo stub |
+| `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-4-6` | Bedrock inference profile |
+| `GENERATION_MODEL` / `LLM_API_KEY` | — | Model and key for Anthropic / OpenAI |
+| `AWS_REGION` | `us-east-1` | Bedrock and S3 region |
+| `S3_BUCKET` / `S3_ENDPOINT_URL` / `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | `rag-docs` / — / — / — | Object storage; endpoint and keys only for MinIO |
+| `REDIS_URL` | — | Celery broker |
+| `POSTGRES_DSN` | — | Reserved; compose runs Postgres, but no code uses it yet |
+
+`.env.example` lists them with comments. `.env` is git-ignored and excluded from
+Docker builds.
+
+---
+
+## Tests and CI
 
 ```bash
-python -m evaluation.runner bootstrap --n 40        # draft from real chunks
-# review and rewrite the drafts, then:
-python -m evaluation.runner run --config-id dense_only --no-rerank --retrieval-only
-python -m evaluation.runner run --config-id hybrid_rerank --retrieval-only
-python -m evaluation.runner run --config-id bedrock_full        # includes generation
-python -m evaluation.runner compare evaluation/results/dense_only_*.json \
-                                    evaluation/results/hybrid_rerank_*.json
+pytest -q                                                     # 35 tests, ~1 s, no Tesseract or network needed
+ruff check . --isolated --select E9,F63,F7,F82                 # the same lint CI runs
 ```
 
-The `bedrock_full` config costs roughly $0.25 across 39 questions and is the only
-one that exercises abstention, citation coverage, and grounding.
+| File | Covers |
+|---|---|
+| `tests/test_parsing.py` | Clause-heading detection: real headings vs wrapped lines, OCR noise, sub-item letters |
+| `tests/test_ocr_gate.py` | Scan detection on in-memory PDFs, `text_quality`, text layer vs OCR choice, `effective_text` |
+| `tests/test_tables.py` | Header promotion vs headerless tables |
+
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`:
+Python 3.12, `pip install -r requirements.txt`, ruff (crash-class rules only —
+the full rule set has a backlog of style findings), then pytest.
+
+`test_ingestion.py`, `test_retrieval.py` and `test_tenant_isolation.py` exist
+with docstrings only; the tenant leak test is the most important one to write
+next.
+
+---
+
+## Adding your own documents
+
+1. Put PDFs in `data/`. The file name (without `.pdf`) becomes the `document_id`.
+2. Ingest: `python run_demo.py` (local, `./data/qdrant`) or upload through the
+   API.
+3. Scanned PDFs work: pages are detected as scans and OCR'd automatically.
+   Install Tesseract first.
+4. To evaluate, add questions to `evaluation/golden_set.jsonl` with
+   `expected_source.document_id` set to the new file name, and name the document
+   in each question when another document could answer it too.
+5. If you remove documents, delete `data/qdrant` (or the collection) and
+   re-ingest; the index is not pruned automatically.
 
 ---
 
 ## Design decisions
 
 **Tenancy is in the payload before auth exists.** Every point carries
-`tenant_id`, `workspace_id`, `version_id`, `acl_principals`, and `effective_from`
+`tenant_id`, `workspace_id`, `version_id`, `acl_principals` and `effective_from`
 from the first ingest. Adding those fields after 100k documents means a full
 re-index; adding them now costs nothing.
 
 **Authorization is structural, not procedural.** `QdrantRepository` is the only
-module permitted to hold a Qdrant client. Every filter is built inside it from a
-`UserContext`, and a search without a `tenant_id` must-clause raises
-`TenantFilterMissing`. In a RAG system an isolation bug does not error — it
-returns a fluent answer built from another tenant's contracts, so the check has
-to be loud. `/v1/documents/commit` re-derives the tenant prefix from the caller's
-context and rejects a client-supplied `source_uri` that points outside it;
-without that, a commit could have another tenant's object ingested into this
-tenant's index.
+module allowed to hold a Qdrant client. Every filter is built inside it from a
+`UserContext`, and a search without a `tenant_id` clause raises
+`TenantFilterMissing`. In RAG an isolation bug does not error — it returns a
+fluent answer built from another tenant's contracts — so the check has to be
+loud. `/v1/documents/commit` re-derives the tenant prefix from the caller's
+context and rejects a `source_uri` outside it.
 
-**Object storage, not local disk.** The API and the workers are separate ECS
-tasks on separate hosts, so a file written to local disk is invisible to the
-process that has to parse it. Compose hid this behind a shared volume until the
-volume was removed deliberately to prove the architecture. Keys are
-content-addressed as `{tenant_id}/originals/{sha256}.pdf`, which makes
-deduplication fall out for free — re-uploading an identical contract resolves to
-a key that already exists and costs one hash instead of a parse and re-embed.
+**Object storage, not local disk.** API and worker are separate tasks on
+separate hosts, so a file on local disk is invisible to the process that parses
+it. Keys are content-addressed as `{tenant_id}/originals/{sha256}.pdf`, so
+re-uploading an identical contract costs one hash, not a parse and re-embed.
 
-**Hybrid retrieval is wired from the start.** The collection is created with
-named `dense` and `sparse` vectors on the first ingest, because Qdrant cannot add
-a named vector to existing points. Deferring it would have meant re-indexing
-everything.
+**Hybrid retrieval is wired from the first ingest.** The collection is created
+with named `dense` and `sparse` vectors because Qdrant cannot add a named vector
+to existing points.
 
-**The repository refuses a dimension mismatch.** Changing the embedding model
-changes the vector width, and writing 384-dim vectors into a 1024-dim collection
-fails in ways that look like a retrieval quality problem rather than a config
-error. `ensure_collection` compares the live collection's width against the
-configured embedder's and raises with both numbers.
+**The repository refuses a dimension mismatch.** Writing 384-dim vectors into a
+1024-dim collection fails in ways that look like bad retrieval, not bad config.
+`ensure_collection` compares widths and raises with both numbers.
 
-**OCR replaces, never supplements.** A page gets one text source: the text layer
-or OCR (`PageRecord.text_source`), never both concatenated. Concatenating both puts
-near-duplicate content into one embedding and dilutes the vector.
+**One text source per page.** A page's text is either its text layer or OCR
+(`PageRecord.text_source`), never both concatenated — that puts near-duplicate
+content into one embedding and dilutes it.
 
-**Retrieve on text, generate on pixels.** Images are retrieved via captions and
-OCR, but the actual image bytes are passed to the multimodal model at answer
-time. A diagram with no embedded text is otherwise both unretrievable and useless
-if retrieved. The Bedrock Converse API takes raw bytes here, not the base64 the
+**OCR on scans, not on digital pages.** A length-only gate trusts any text layer,
+including a scanner's noisy one. A coverage-only gate would OCR digital pages for
+nothing. Combining "is this page a scan?" with a quality comparison handles both.
+`text_quality` measures token *shape* (letters mixed with digits, `_`,
+capital-I-for-l), not faithfulness, so it is only used to choose between two
+readings of a scanned page — never to second-guess a digital text layer.
+
+**Headers must look like labels.** pdfplumber returns grids, not semantics. Row 0
+becomes column names only when it has no blanks, no duplicates and short
+single-line cells; otherwise every row stays data with positional column names,
+so nothing is lost to a bad guess.
+
+**Retrieve on text, generate on pixels.** Image chunks are retrieved through
+their caption and OCR text, but the image bytes go to the multimodal model at
+answer time. The Bedrock Converse API takes raw bytes, not the base64 the
 Anthropic Messages API expects.
 
-**Images dedupe on content hash, not xref.** The same logo gets a different xref
-on every page it appears on, so xref-keyed dedupe extracts it 24 times.
+**Images dedupe on content hash, not xref.** The same logo has a different xref
+on every page, so xref-keyed dedupe extracts it once per page.
 
-**`/ready` treats a missing collection as ready.** The Qdrant collection does not
-exist until the first ingest, so returning 503 on "collection not found" would
-keep a freshly deployed task out of the load balancer permanently, and the first
-ingest can only arrive through that load balancer.
+**`/ready` treats a missing collection as ready.** The collection does not exist
+until the first ingest, and the first ingest arrives through the load balancer —
+failing readiness on "not found" would keep a fresh deployment out forever.
 
-**Celery is configured for correctness over throughput.** `task_acks_late` with
-`task_reject_on_worker_lost` so a document whose worker dies is redelivered
-rather than lost; `worker_prefetch_multiplier=1` so a long parse does not hold a
-queue of short jobs hostage; `worker_max_tasks_per_child=50` because PyMuPDF and
-the embedding models leak enough over time to matter.
+**Celery favours correctness over throughput.** `task_acks_late` with
+`task_reject_on_worker_lost`, so a document whose worker dies is redelivered, not
+lost; `worker_prefetch_multiplier=1`, so a long parse doesn't hold short jobs
+hostage; `worker_max_tasks_per_child=50`, because PyMuPDF and the models leak.
 
-**Evaluation relevance matches on page, not chunk ID.** Chunk IDs are a function
-of the chunking config; change chunk size and every ID changes, which makes a
-chunk-keyed golden set useless for exactly the comparison it exists to support.
-Pages are stable across configs. Each distinct relevant page is credited once —
-crediting it per matching chunk produced nDCG above 1.0.
+**Evaluation matches on page, not chunk id.** Chunk ids change with every
+chunking config, which would make the golden set useless for exactly the
+comparisons it exists for. Each relevant page is credited once — crediting it
+per matching chunk produced nDCG above 1.0.
 
-**A cited sentence is never tested for refusal wording.** Citation coverage
-previously discarded any sentence matching a refusal pattern, including one that
-cited a source *and* noted a gap ("…per clause 11.4 [1], but no clause specifies
-X"), which left zero factual sentences and scored a fully grounded answer at
-0.00. Relatedly, coverage over zero factual sentences returns 1.0, not 0.0 — a
-correct abstention is not an ungrounded answer.
+**A cited sentence is never tested for refusal wording.** Coverage used to drop
+any sentence matching a refusal pattern, including "…per clause 11.4 [1], but no
+clause specifies X", scoring a fully grounded answer 0.00. Coverage over zero
+factual sentences is 1.0: a correct abstention is not an ungrounded answer.
 
-**Embeddings are cached by content hash.** Contract boilerplate repeats heavily
-across a portfolio; the same clause should be embedded once. Measured 50% cache
-hit rate when the same document was ingested under a second tenant.
+**Embeddings are cached by content hash.** Boilerplate repeats across a
+portfolio; the same clause is embedded once (50% hit rate measured when one
+document was re-ingested under a second tenant).
 
 ---
 
-## Operational notes
+## Known issues
 
-Things that cost real time, recorded so they cost it once.
+**Abstention never fires.** `ABSTAIN_THRESHOLD` is 0.35, but
+`bge-reranker-v2-m3` outputs a sigmoid whose top score floors well above it: on
+this corpus the lowest top score across 16 test questions (8 unanswerable) was
+**0.58**, so 0 of 16 abstained. Refusals come from the model declining in its own
+words, not from the threshold. The answerable and unanswerable score ranges
+overlap, so no single threshold separates them cleanly; calibrating means picking
+from the measured distribution (notebook §11).
 
-**Compose hardcodes `EMBEDDING_MODEL`.** The value is a literal in the compose
-file, not `${EMBEDDING_MODEL}`, so exporting the variable in your shell has no
-effect and an embedding-model A/B silently compares a config against itself. Edit
-the literal or run the comparison outside compose.
+**`false_answer_rate` reads 1.000 in retrieval-only runs.** `--retrieval-only`
+skips generation, where abstention lives, so the abstention metrics have nothing
+to measure. It is a harness artifact, not a result.
 
-**Compose does not expand `~` in volume paths.** A bind mount written as
-`~/.aws:/home/app/.aws` creates a directory literally named `~` and mounts that.
+**The Docker images run without reranking.** Neither Dockerfile installs
+`sentence-transformers`, and `build_reranker` falls back to a no-op with a
+warning. The stack therefore serves fused order (the "Hybrid" row in
+[Results](#results)) and cannot abstain. Adding it pulls torch (~2 GB) into the
+image.
 
-**Container directories must be writable by uid 1001.** Logs, uploads, and parse
-output all default to paths owned by root while the process runs unprivileged.
-Scratch output goes to `/tmp/work`, and an unwritable log directory degrades to
-console rather than crashing.
+**Authentication is a placeholder.** Outside `ENVIRONMENT=local`, any bearer
+token is accepted without verification and mapped to the default tenant.
+Tenant isolation is enforced in the repository, but nothing yet establishes who
+the caller is.
 
-**Reranker detection is by name, not type.** A `NoOpReranker` subclass that did
-real scoring was treated as a no-op by an `isinstance` check, silently disabling
-the abstention path. The check is now `getattr(reranker, "name", "none") !=
-"none"`.
+**Some wrapped lines are read as section headings.** A line starting with a
+number followed by a period, such as a numbered list item (`1. Provide NASA with
+data…`) or a wrapped reference (`3.3 of AFP) that…`), is detected as a clause
+heading, giving chunks false `§` labels. It affects section labels and chunk
+boundaries, not which text is indexed.
 
-**`.env` is gitignored and excluded in `.dockerignore`.** A secret that enters an
-image layer persists in that layer even if a later step deletes it.
+**Comparisons across tables are out of reach.** "Which milestone pays the most?"
+needs all ten CSP table pages at once; page-level retrieval returns some of them.
+This is `eval_009`, the only miss with reranking.
+
+**Compose hard-codes `EMBEDDING_MODEL`.** It is a literal in
+`docker/docker-compose.yml`, not `${EMBEDDING_MODEL}`, so changing `.env` has no
+effect on the stack. Edit the literal (and recreate the collection).
+
+---
+
+## Troubleshooting
+
+**Notebook: everything shows `MISSING` / `No module named 'pandas'`.** The
+notebook is on another project's kernel. Select **Multimodal RAG (.venv)** (see
+[the notebook section](#the-walkthrough-notebook) to register it).
+
+**Notebook: `ImportError: cannot import name …` right after `git pull`.** The
+running kernel still holds the old modules. Restart the kernel, then run all
+cells from the top.
+
+**Old answers or a dimension error after changing documents or models.** The
+index still holds the old chunks or vector width. Delete `data/qdrant` (local) or
+the collection (server) and re-ingest.
+
+**Docker: settings from `.env` are ignored.** Pass `--env-file .env`; Compose
+otherwise reads `docker/.env`.
+
+**Docker: a bind mount created a directory named `~`.** Compose does not expand
+`~` in volume paths; use an absolute path.
+
+**Docker: permission denied writing logs or output.** Containers run as uid
+1001. Scratch output goes to `/tmp/work`; an unwritable log directory degrades to
+console logging.
+
+**Bedrock: model not found / on-demand throughput error.** Use the inference
+profile id with its prefix (`global.anthropic…`), and leave `GENERATION_MODEL`
+unset. `aws bedrock list-inference-profiles --region us-east-1` lists what your
+account can reach.
+
+**Apple Silicon: `cryptography` fails to build.** The interpreter is x86_64 under
+Rosetta:
+
+```bash
+python -c "import platform; print(platform.machine())"   # want arm64
+uv python install cpython-3.12-macos-aarch64              # if it says x86_64
+```
 
 ---
 
 ## Project layout
 
 ```
-config/          settings.py — env-driven, validated at import
+config/            settings.py — env-driven settings, validated at import
 src/
-  core/          models.py (typed domain objects), context.py (tenancy)
-  parsing/       page_text · ocr · tables · images · chunker · pipeline
-  ingestion/     embedder (pluggable) · pipeline (parse→embed→index) · state
-  repositories/  qdrant_repo (sole Qdrant client) · object_store (S3/MinIO)
-  retrieval/     service — hybrid, RRF, rerank
-  generation/    service (Bedrock/Anthropic providers) · context_builder · citations
-  workers/       app.py — Celery tasks, queue routing
-  api/           main.py · deps.py · routers/ (documents, chat, health)
-evaluation/      metrics · runner · golden_set.jsonl · results/
-docker/          Dockerfile · docker-compose.yml
-logger/          structured logging, configured once per process
-exception/       pipeline exception carrying stage context
-ask.sh           CLI — question in, cited answer and metrics out
+  core/            models.py (typed domain objects) · context.py (tenancy: UserContext, IngestContext)
+  parsing/         page_text · ocr · images · tables · chunker · pipeline (ComplexPDFParser)
+  ingestion/       embedder (fastembed, cached) · pipeline (parse → embed → index)
+  repositories/    qdrant_repo (the only Qdrant client) · object_store (S3 / MinIO)
+  retrieval/       service — hybrid search, RRF, rerank, abstention
+  generation/      service (Bedrock / Anthropic / OpenAI / echo) · context_builder · citations
+  workers/         app.py — Celery app and the ingest.document task
+  api/             main.py (app, /health, /ready) · deps.py (auth context) · routers/ (documents, chat)
+  enrichment/ observability/ security/   placeholders for later phases (one-line modules)
+evaluation/        metrics · runner (CLI) · golden_set.jsonl · results/ (git-ignored)
+notebooks/         01_pipeline_walkthrough.ipynb · _output/ (git-ignored)
+tests/             pytest suite
+data/              the two corpus PDFs; local Qdrant and parse output land here (git-ignored)
+docker/            Dockerfile.api · Dockerfile.worker · docker-compose.yml
+.github/workflows/ ci.yml — ruff + pytest
+logger/            structured logging, configured once per process
+exception/         pipeline exception carrying stage context
+apps/              streamlit_admin (placeholder)
+alembic/ prompt_library/   reserved for Phase 2 schema and prompt versions (empty)
+run_demo.py        ingest data/ locally and ask three questions
+ask.sh             CLI against the API: question in, cited answer and metrics out
+template.py        the scaffold script that created the folder structure
 ```
+
+Notebook §14 lists every placeholder module and its planned purpose.
 
 ---
 
@@ -488,66 +728,132 @@ ask.sh           CLI — question in, cited answer and metrics out
 | Phase | Scope | State |
 |---|---|---|
 | 1.5 | Backend extraction, conditional OCR, typed models | ✅ |
-| 2 | Identity, workspaces, document ownership | partial |
-| 3 | Async ingestion — queue, workers, object storage | ✅ |
+| 2 | Identity, workspaces, document ownership (Postgres) | partial |
+| 3 | Async ingestion: queue, worker, object storage | ✅ |
 | 3.5 | Evaluation harness and recorded baseline | ✅ |
-| 4 | Tenant/RBAC filtering, audit log, leak test in CI | partial |
+| 4 | Token verification, RBAC filtering, audit log, tenant leak test in CI | partial |
 | 5 | Hybrid + reranking, abstention threshold | ✅ / mis-tuned |
-| 6 | Vision captions, table intelligence, bbox citations | partial |
-| 6.5 | Effective-dated versioning, incremental re-ingestion | |
-| 7 | Tracing, dashboards, cost attribution, **regression gate** | next |
+| 6 | Vision captions, table intelligence (SQL over tables), bbox citations | partial |
+| 6.5 | Effective-dated versioning, incremental re-ingestion | — |
+| 7 | Tracing, dashboards, cost attribution, **eval regression gate** | next (CI for tests ✅) |
 | 8 | Production API | ✅ |
-| 9 | Connectors, quotas, billing, governance | |
+| 9 | Connectors, quotas, billing, governance | — |
 
-Evaluation was pulled ahead of the quality phases deliberately. Reranking adds
-two seconds and a GPU to the bill; multimodal enrichment adds a per-page model
-call. Both are probably worth it, but "probably" is not a number — and the
-comparisons above are what turned that guess into +68% nDCG@5 at a stated cost,
-and into the discovery that the larger embedding model was not worth its vector
-width.
+Evaluation was pulled ahead of the quality phases on purpose: reranking adds
+seconds and a GPU to the bill, multimodal enrichment adds a model call per page,
+and "probably worth it" is not a number.
 
-The regression gate in Phase 7 is the piece that makes the evaluation harness
-load-bearing rather than decorative: the eval runs on every push and the build
-fails when nDCG@5 or Recall@20 drops past a tolerance. Without it, a harness is
+The next piece is the **eval regression gate**: run the retrieval-only eval in CI
+on every push and fail the build when nDCG@5 or Recall@20 drops past a
+tolerance. CI already runs the tests; without the eval in it, the harness is
 something you run when you remember to.
 
-There is no frontend phase. The CLI and the evaluation runner are the interface;
-a browser UI would demonstrate nothing the metrics do not.
-
----
-
-## Stack
-
-Python 3.12 · FastAPI · Celery · Redis · Qdrant · S3/MinIO · PyMuPDF ·
-Tesseract · pdfplumber · fastembed · sentence-transformers · AWS Bedrock ·
-Pydantic · structlog · Docker Compose
+There is no frontend phase: the API, `ask.sh`, the notebook and the evaluation
+runner are the interface.
 
 ---
 
 ## Not built, and why
 
-**Regression gate (GitHub Actions)** — next. The eval harness and the recorded
-baselines exist; what's missing is running them on every push and failing the
-build when nDCG@5 or Recall@20 drops past a tolerance. Until that runs
-automatically, a harness is something you execute when you remember to.
+**Eval regression gate** — next (see Roadmap). The CI workflow and the harness
+both exist; what remains is running the eval in CI, which needs the embedding
+model download cached and a stored baseline to compare against.
 
-**PostgreSQL** — job records live behind the job store and document metadata
-lives in Qdrant payloads, so listing a tenant's documents means querying the
-vector database, and the audit log does not survive a restart. Both are needed
-for identity (Phase 2) and the audit trail (Phase 4). Deferred because it is
-schema, migrations, and a fourth stateful service for no measurable retrieval
-or generation gain.
+**PostgreSQL** — compose runs it, but no code uses it yet. Job records live
+behind the job store and document metadata lives in Qdrant payloads, so listing a
+tenant's documents queries the vector database and the audit log does not
+survive a restart. Needed for identity (Phase 2) and the audit trail (Phase 4);
+deferred because it is schema and migrations with no retrieval or generation
+gain.
 
-**OpenTelemetry** — deferred, not merely unbuilt. Its value is locating latency
-across service boundaries, but per-query retrieval and generation timings are
-already reported separately and structlog correlates a request across the API
-and the worker. It earns a collector at the traffic level where the interesting
-case is a slow query that cannot be reproduced.
+**OpenTelemetry** — deferred. Per-query retrieval and generation timings are
+already reported separately, and structlog correlates a request across API and
+worker. A collector earns its place when the interesting case is a slow query
+that cannot be reproduced.
 
 **RAGAS** — evaluated and declined. Its metrics are LLM-as-judge, which makes
-every eval run slow, costly, and nondeterministic — poor properties for
-something gating a build. The hand-rolled metrics here are also more
-defensible: page-level relevance matching is inspectable, and two real bugs
-were found in it (nDCG above 1.0 from double-crediting a page; a correct
-abstention scored as ungrounded). Neither is findable in a library treated as
-an oracle.
+every run slow, costly and nondeterministic — poor properties for something that
+should gate a build. The hand-rolled metrics are inspectable, and two real bugs
+were found in them (nDCG above 1.0 from double-crediting a page; a correct
+abstention scored as ungrounded), which a library treated as an oracle would have
+hidden.
+
+---
+
+## Earlier measurements
+
+Kept as a record of the decisions they drove. They were measured on corpora that
+are no longer in the repository, so they are not comparable with
+[Results](#results).
+
+### 2006 COTS agreement (scanned) — the scan-aware OCR gate
+
+The 2006 NASA–SpaceX COTS agreement is 48 scanned pages with a scanner's text
+layer. The original length-only gate trusted that layer on every page.
+
+| | Length-only gate | Scan-aware gate |
+|---|---|---|
+| Pages OCR'd | 0/48 | 48/48 (Tesseract kept on all 48) |
+| Mean `text_quality` (layer → Tesseract) | 0.964 | 0.981 |
+| Malformed dollar amounts (`$I0,000,000`, `$12,3`) | 2 | 0 |
+| Words per line | 5.3 | 9.2 |
+| Parse time | ~36 s | ~36 s (page-scan images no longer OCR'd twice) |
+| Retrieval Recall@5, 70 questions, reranked | 0.944 | 0.944 |
+
+Retrieval did not change: dense embeddings already tolerated the noise. The gain
+is in the text that generation quotes — exact figures and terms.
+
+### Synthetic 24-page contract — conditional OCR, reranking, embedding size
+
+A synthetic contract (16 tables, 13 images, 89 chunks) with a 39-question
+templated golden set.
+
+| | OCR every page | Gated OCR |
+|---|---|---|
+| Wall clock | 10.4 s | **2.5 s** |
+| Pages OCR'd | 24/24 | 0/24 |
+| Chunks | 53 | **89** |
+
+Forcing OCR onto pages with a good text layer lost the clause-heading structure
+chunking depends on: **OCR-everything is lossier, not just slower.**
+
+| Metric | Dense only | + rerank, bge-large | + rerank, bge-small |
+|---|---|---|---|
+| Recall@5 | 0.500 | 0.794 | **0.824** |
+| nDCG@5 | 0.398 | 0.667 | **0.729** |
+| Hit@1 | 0.265 | 0.500 | **0.618** |
+| p95 latency | 24 ms | ~2.0 s | ~2.0 s |
+
+Reranking left Recall@20 unchanged (0.853): it fixes *ordering*, not *finding*.
+The smaller embedding model won on every metric at a quarter of the vector
+width, plausibly because the reranker absorbs the work a stronger first-stage
+embedder would do — which is why `bge-small-en-v1.5` is the default.
+
+On that corpus, generation on Bedrock (`claude-sonnet-4-6`) took 0.9–2.8 s and
+~$0.006 per query, reconstructed full tables with their footnotes, reported
+conflicting definitions instead of averaging them, and refused a question whose
+answer was absent rather than assembling one from adjacent text.
+
+---
+
+## Stack
+
+Python 3.12 · FastAPI · Celery · Redis · Qdrant · S3 / MinIO · PyMuPDF ·
+Tesseract · pdfplumber · fastembed · sentence-transformers · AWS Bedrock ·
+Pydantic · structlog · pytest · ruff · GitHub Actions · Docker Compose
+
+---
+
+## Data sources
+
+Both corpus documents are published by NASA under the NASA Transition
+Authorization Act of 2017 (Space Act Agreements must be posted publicly), from
+the [NASA Space Act Agreement reading room](https://www.nasa.gov/):
+
+- CSP funded SAA (2022):
+  `https://www.nasa.gov/wp-content/uploads/static/saa/domestic/36564_CSP_FSAA_NNC2236564_SpaceX_fully_executed.pdf`
+- CCSC2 unfunded SAA (2023):
+  `https://www.nasa.gov/wp-content/uploads/static/saa/domestic/38918_SpaceX_CCSC2_SAA-UA-23-38918_Baseline_signed.pdf`
+
+They name NASA and SpaceX personnel with contact details. Those are public
+record, but the golden set and the docs deliberately do not use them.
