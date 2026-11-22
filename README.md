@@ -49,7 +49,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | Configuration | **Working** | Env-driven (`.env` + environment), validated at import |
 | Structured logging | **Working** | structlog; readable console locally, JSON when deployed |
 | Ingestion → Qdrant | **Working** | Dense + sparse named vectors, tenant-scoped payloads, embedding cache |
-| Tenant isolation | **Enforced** | One repository builds every filter; a search without a tenant filter raises |
+| Tenant isolation | **Enforced, tested** | One repository builds every filter; a search without a tenant filter raises; point ids are per tenant |
 | Retrieval | **Working** | Dense + sparse, RRF fusion, `bge-reranker-v2-m3` cross-encoder |
 | Generation | **Working** | Bedrock Converse / Anthropic / OpenAI, numbered citations, coverage check |
 | Object storage | **Working** | Content-addressed S3 / MinIO, presigned upload |
@@ -57,7 +57,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | API | **Working** | Upload, presigned commit, job status, chat, streamed chat, search-only, health |
 | Containers | **Working** | Compose: api, worker, redis, qdrant, minio (+ bucket init), postgres |
 | Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
-| Tests + CI | **Working** | 35 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 46 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
 | Abstention | **Mis-tuned** | Implemented, but the threshold never fires — see [Known issues](#known-issues) |
 | Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
@@ -498,7 +498,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                                     # 35 tests, ~1 s, no Tesseract or network needed
+pytest -q                                                     # 46 tests, ~1 s, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82                 # the same lint CI runs
 ```
 
@@ -507,14 +507,14 @@ ruff check . --isolated --select E9,F63,F7,F82                 # the same lint C
 | `tests/test_parsing.py` | Clause-heading detection: real headings vs wrapped lines, OCR noise, sub-item letters |
 | `tests/test_ocr_gate.py` | Scan detection on in-memory PDFs, `text_quality`, text layer vs OCR choice, `effective_text` |
 | `tests/test_tables.py` | Header promotion vs headerless tables |
+| `tests/test_tenant_isolation.py` | Two tenants ingesting the same contract (same `document_id` and `version_id`): both keep their chunks, dense and hybrid search return only the caller's tenant, version flips stay in their tenant, a missing tenant raises. Runs on an in-memory Qdrant |
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`:
 Python 3.12, `pip install -r requirements.txt`, ruff (crash-class rules only —
 the full rule set has a backlog of style findings), then pytest.
 
-`test_ingestion.py`, `test_retrieval.py` and `test_tenant_isolation.py` exist
-with docstrings only; the tenant leak test is the most important one to write
-next.
+`test_ingestion.py` and `test_retrieval.py` exist with docstrings only;
+end-to-end ingestion and reranked-retrieval tests are the next to write.
 
 ---
 
@@ -552,6 +552,14 @@ context and rejects a `source_uri` outside it.
 separate hosts, so a file on local disk is invisible to the process that parses
 it. Keys are content-addressed as `{tenant_id}/originals/{sha256}.pdf`, so
 re-uploading an identical contract costs one hash, not a parse and re-embed.
+
+**Point ids are per tenant.** A point's id is a UUID derived from
+`tenant_id | version_id | page | chunk_no`, so re-ingesting a document upserts in
+place (retries are safe) while two tenants with the same contract never collide.
+`version_id` comes from the file name and content hash, so it is *not* unique
+across tenants; ids built from it alone let a second tenant's upload overwrite
+the first tenant's points and re-stamp them as its own. The same rule applies to
+`set_version_current`, which only flips points inside the caller's tenant.
 
 **Hybrid retrieval is wired from the first ingest.** The collection is created
 with named `dense` and `sparse` vectors because Qdrant cannot add a named vector
@@ -665,6 +673,10 @@ cells from the top.
 index still holds the old chunks or vector width. Delete `data/qdrant` (local) or
 the collection (server) and re-ingest.
 
+**Duplicate results after upgrading past the per-tenant point id change.** Indexes
+built before it use the old ids, so re-ingesting writes new points next to the
+old ones. Recreate the collection (or delete `data/qdrant`) and re-ingest once.
+
 **Docker: settings from `.env` are ignored.** Pass `--env-file .env`; Compose
 otherwise reads `docker/.env`.
 
@@ -731,7 +743,7 @@ Notebook §14 lists every placeholder module and its planned purpose.
 | 2 | Identity, workspaces, document ownership (Postgres) | partial |
 | 3 | Async ingestion: queue, worker, object storage | ✅ |
 | 3.5 | Evaluation harness and recorded baseline | ✅ |
-| 4 | Token verification, RBAC filtering, audit log, tenant leak test in CI | partial |
+| 4 | Token verification, RBAC filtering, audit log, tenant leak test in CI | partial (leak tests ✅) |
 | 5 | Hybrid + reranking, abstention threshold | ✅ / mis-tuned |
 | 6 | Vision captions, table intelligence (SQL over tables), bbox citations | partial |
 | 6.5 | Effective-dated versioning, incremental re-ingestion | — |

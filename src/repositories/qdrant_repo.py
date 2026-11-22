@@ -38,13 +38,23 @@ class TenantFilterMissing(RuntimeError):
     """Raised when a search would run without tenant scoping."""
 
 
-def point_id(version_id: str, page_no: int, chunk_no: int) -> str:
-    """Deterministic point ID.
+def point_id(tenant_id: str, version_id: str, page_no: int, chunk_no: int) -> str:
+    """Deterministic point ID, unique per tenant.
 
-    Re-indexing the same chunk upserts in place rather than creating a
-    duplicate, which makes ingestion safely retryable.
+    Re-indexing the same chunk for the same tenant upserts in place rather
+    than creating a duplicate, which makes ingestion safely retryable.
+
+    The tenant must be part of the ID. `version_id` is derived from the file
+    name (and content hash), so two tenants ingesting the same contract get
+    the same version_id; without the tenant, the second upsert would replace
+    the first tenant's points and re-stamp them with the second tenant's id,
+    silently emptying the first tenant's index.
     """
-    return str(uuid.uuid5(POINT_NAMESPACE, f"{version_id}|{page_no}|{chunk_no}"))
+    if not tenant_id:
+        raise ValueError("point_id requires a tenant_id")
+    return str(
+        uuid.uuid5(POINT_NAMESPACE, f"{tenant_id}|{version_id}|{page_no}|{chunk_no}")
+    )
 
 
 class QdrantRepository:
@@ -175,7 +185,7 @@ class QdrantRepository:
 
             points.append(
                 models.PointStruct(
-                    id=point_id(ctx.version_id, chunk.page_number, chunk.chunk_no),
+                    id=point_id(ctx.tenant_id, ctx.version_id, chunk.page_number, chunk.chunk_no),
                     vector=vector,
                     payload={
                         **tenancy,
@@ -356,22 +366,37 @@ class QdrantRepository:
     # Versioning and deletion
     # ------------------------------------------------------------
 
-    def set_version_current(self, version_id: str, is_current: bool) -> None:
-        """Flip a version's visibility. Half of the atomic cutover."""
+    def set_version_current(
+        self, tenant_id: str, version_id: str, is_current: bool
+    ) -> None:
+        """Flip a version's visibility. Half of the atomic cutover.
+
+        Scoped to the tenant: version_ids are not unique across tenants
+        (they derive from file names), so an unscoped flip would change
+        another tenant's documents.
+        """
+        if not tenant_id:
+            raise TenantFilterMissing("set_version_current requires a tenant_id")
         self._client.set_payload(
             collection_name=self.collection,
             payload={"is_current": is_current},
             points=models.Filter(
                 must=[
                     models.FieldCondition(
+                        key="tenant_id", match=models.MatchValue(value=tenant_id)
+                    ),
+                    models.FieldCondition(
                         key="version_id", match=models.MatchValue(value=version_id)
-                    )
+                    ),
                 ]
             ),
             wait=True,
         )
         logger.info(
-            "version_visibility_set", version_id=version_id, is_current=is_current
+            "version_visibility_set",
+            tenant_id=tenant_id,
+            version_id=version_id,
+            is_current=is_current,
         )
 
     def delete_document(self, tenant_id: str, document_id: str) -> None:
