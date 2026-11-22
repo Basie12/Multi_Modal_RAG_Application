@@ -79,61 +79,58 @@ embedding is batch-bound, reranking is GPU-bound.
 
 ## Corpus
 
-The demo corpus is two public NASA–SpaceX Space Act Agreements, chosen so that
-both the OCR path and the table path have real work to do. `data/` holds both, and
-`IngestionPipeline.ingest_directory("data")` ingests them with `document_id` =
-file name.
+The demo corpus is two recent public NASA–SpaceX Space Act Agreements, both
+born-digital. `data/` holds both, and `IngestionPipeline.ingest_directory("data")`
+ingests them with `document_id` = file name.
 
-| | COTS (2006) | CCSC2 (2023) |
+| | CSP (2022) | CCSC2 (2023) |
 |---|---|---|
-| File | `NASA_SpaceX_COTS_Space_Act_Agreement.pdf` | `NASA_SpaceX_CCSC2_Space_Act_Agreement_2023.pdf` |
-| Source | [nasa.gov](https://www.nasa.gov/wp-content/uploads/2015/04/189228main_setc_nnj06ta26a.pdf) | [nasa.gov SAA reading room](https://www.nasa.gov/wp-content/uploads/static/saa/domestic/38918_SpaceX_CCSC2_SAA-UA-23-38918_Baseline_signed.pdf) (SAA-UA-23-38918, signed June 2023) |
-| Kind | 48 scanned pages + a 2006 scanner OCR text layer | 24 born-digital pages |
-| Exercises | **OCR**: scan detection, text layer vs Tesseract | **Tables**: the 13-milestone Starship schedule (pp. 3–5) |
-| Parse (measured) | 48 pages → 105 chunks, OCR 48/48, 0 tables, ~36s | 24 pages → 120 chunks, OCR 0/24, 3 tables, <1s |
+| File | `NASA_SpaceX_CSP_Space_Act_Agreement_2022.pdf` | `NASA_SpaceX_CCSC2_Space_Act_Agreement_2023.pdf` |
+| Agreement | Funded SAA, Communications Services Project (optical data relay), signed 31 May 2022 | Unfunded SAA-UA-23-38918, Collaborations for Commercial Space Capabilities 2, signed 13 June 2023 |
+| Source | [nasa.gov SAA reading room](https://www.nasa.gov/wp-content/uploads/static/saa/domestic/36564_CSP_FSAA_NNC2236564_SpaceX_fully_executed.pdf) | [nasa.gov SAA reading room](https://www.nasa.gov/wp-content/uploads/static/saa/domestic/38918_SpaceX_CCSC2_SAA-UA-23-38918_Baseline_signed.pdf) |
+| Tables | Appendix B: 14 milestones with amounts and due dates, one table per page (pp. 29–38), $69,955,973 total | Article 4: 13 Starship milestones with target quarters, split over pp. 3–5 |
+| Parse (measured) | 38 pages → 189 chunks, OCR 0/38, 10 tables, 1 tiny image filtered, 1.5s | 24 pages → 120 chunks, OCR 0/24, 3 tables, 0.6s |
 
-**OCR gate.** OCR used to run only when a page had fewer than `OCR_MIN_CHARS`
-selectable characters. Every COTS page has a text layer, so OCR never ran and
-retrieval used the scanner's noisy text (`CO_CIAL`, `AGREEM_ENT`, `$I0,000,000`).
-Now a page whose largest image covers at least `OCR_SCAN_COVERAGE` (0.85) of it
-is treated as a scan: Tesseract re-reads the 2× render, and `OcrRunner.prefer_ocr()`
-keeps whichever reading scores better on `text_quality` (share of tokens that look
-like real words or numbers). Tesseract wins unless it scores more than
-`OCR_QUALITY_MARGIN` lower, comes back under half the length, or fails. On COTS it
-won all 48 pages. Full-page scan images are flagged `is_page_scan` and no longer
-OCR'd a second time by the image extractor, so parse time stayed flat (~36s).
+The two contracts share most of their boilerplate (authority, liability
+cross-waiver, IP, termination, disputes), which makes retrieval harder than on a
+single document: the right clause exists in both, and only the document decides
+which is correct.
 
-Measured effect on COTS text: dollar amounts read 41 vs 39, with 0 vs 2 malformed
-(`$I0,000,000`, `$12,3`); words per line 9.2 vs 5.3. **Measured effect on
-retrieval: none.** On the 70-question set, Recall@5 is unchanged (0.900 hybrid,
-0.944 reranked), reranked Hit@1 unchanged at 0.933, hybrid Hit@1 0.783 → 0.767
-(one question net). Dense embeddings already tolerated the noise. The value is in
-what generation quotes, not in what retrieval finds.
+**OCR.** Neither file has scanned pages, so OCR runs on 0 of 62 pages, which is
+correct: on a digital page the text layer *is* the source text, and Tesseract can
+only reproduce it or add errors. The gate has two triggers: fewer than
+`OCR_MIN_CHARS` selectable characters, or a page whose largest image covers at
+least `OCR_SCAN_COVERAGE` (0.85) of it, i.e. a scan. On a scan with a text layer,
+`OcrRunner.prefer_ocr()` keeps whichever reading scores better on `text_quality`.
+That path was measured on the 2006 COTS scan this corpus replaced (Tesseract won
+48/48 pages; malformed dollar amounts 2 → 0; retrieval unchanged) and is covered
+by `tests/test_ocr_gate.py` with synthetic scans.
 
-**Tables.** pdfplumber finds nothing on the COTS scan (the payment schedule is
-pixels). On CCSC2 it extracts the milestone schedule as three tables. That
-schedule has no header row, so `TableExtractor` no longer promotes a first row
-with multi-line or long (> 60 chars) cells to column names; it used to turn
-Milestone #1 into a "header".
+**Tables.** Both schedules are headerless: their first row is Milestone 1. A first
+row with multi-line or long (> 60 chars) cells is kept as data rather than promoted
+to column names. Every CSP amount can be read straight from table cells, and they
+sum to the $69,955,973 total.
 
-**Golden set.** `evaluation/golden_set.jsonl` has 70 questions: the 40 COTS items
-(34 answerable, 6 unanswerable) plus 30 CCSC2 items (26 answerable, 7 of them from
-the milestone table; 4 unanswerable, including two traps: a milestone *payment*
-under an agreement with no transfer of funds, and the contents of an Appendix 2
-that is a heading with no body). Every answerable item carries a `document_id`,
-and relevance is judged by document + page. COTS questions that said "this
-agreement" now name the COTS agreement, so none is ambiguous across the two
-contracts; the COTS unanswerables are phrased as "either agreement" and were
-checked against CCSC2 too.
+**Golden set.** `evaluation/golden_set.jsonl` has 60 questions: 30 CSP and 30
+CCSC2. 52 are answerable and 8 unanswerable; 13 are answered from milestone tables;
+16 easy, 29 medium, 15 hard. Each CSP item carries a verbatim evidence quote,
+checked by script against its page. Every answerable item has a `document_id`,
+relevance is judged by document + page, and every question names its agreement
+(or says "either agreement"). The unanswerables include traps: a per-gigabyte
+price that is only ever "drafted", a milestone *payment* under the unfunded CCSC2,
+and an Appendix 2 that is a heading with no body. Personal contact details in the
+points-of-contact articles are deliberately not asked about.
 
-| Retrieval-only, 70 questions | Recall@5 | Hit@1 | MRR | COTS Recall@5 | CCSC2 Recall@5 |
-|---|---|---|---|---|---|
-| Hybrid (RRF) | 0.900 | 0.767 | 0.850 | 0.941 | 0.846 |
-| Hybrid + rerank | 0.944 | 0.933 | 0.954 | 0.941 | 0.949 |
+| Retrieval-only, 60 questions | Recall@5 | Hit@1 | MRR | CSP Recall@5 | CCSC2 Recall@5 | Table questions Recall@5 |
+|---|---|---|---|---|---|---|
+| Hybrid (RRF) | 0.846 | 0.673 | 0.780 | 0.827 | 0.865 | 0.692 |
+| Hybrid + rerank | 0.925 | 0.885 | 0.927 | 0.902 | 0.949 | 0.855 |
 
-Reranking matters more on CCSC2 (0.846 → 0.949 Recall@5): its pages share a
-long running header and boilerplate, so fused ranking alone mixes them up. The
-one miss in both configs is a COTS question (assignment, `eval_020`).
+Reranking is worth +0.08 Recall@5 and +0.21 Hit@1 here, mostly by separating the
+two contracts' shared boilerplate. The one miss with reranking is `eval_009`
+("which CSP milestone carries the largest payment"): answering needs a comparison
+across ten table pages, which page-level retrieval cannot do. That is the case for
+the planned table store (Phase 6: normalized tables queried with SQL).
 
 > **Generation metrics for this corpus are pending a run with `USE_LLM`.**
 > The figures below were measured on the previous corpus and are kept as a record
@@ -250,7 +247,7 @@ the metric has nothing to measure and degenerates. It is a harness artifact, not
 a system result. A full run with generation is what produces the first real
 number.
 
-**The previous golden set was templated** (replaced for the COTS corpus). Questions were drafted from real chunks and
+**The previous golden set was templated** (since replaced). Questions were drafted from real chunks and
 phrased mechanically ("What does section 11.4 say?"), which is why answerable and
 unanswerable questions score close to each other — the phrasing carries signal
 the content does not. Absolute values will drop once they are rewritten as a user

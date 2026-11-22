@@ -14,7 +14,7 @@ for result in ing.ingest_directory("data"):
 gen = GenerationService(retrieval=RetrievalService(repository=repo, embedder=ing.embedder))
 ctx = system_context()
 
-for q in ["How much is NASA paying SpaceX for the first COTS milestone?",
+for q in ["How much is NASA paying SpaceX for CSP Milestone 1?",
           "When is the Starship orbital flight attempt scheduled under CCSC2?",   # answered from the milestone table
           "What is the late-delivery penalty rate?"]:  # in neither document: should abstain
     a = gen.answer(q, ctx)
