@@ -21,11 +21,18 @@ from typing import Iterable, Optional
 from config.settings import settings
 from src.core.models import Chunk, ContentType, PageRecord, TableRecord
 
-# Contract section headings: "7.", "7.3", "7.3.2", "Section 7.3", "Article IV"
+# Contract section headings: "7.", "7.3", "7.3.2", "Section 7.3", "Article IV".
+#
+# Bare numbers need a trailing "." or ")" (or a multi-level "7.3"), and Roman
+# numerals need a keyword. Otherwise scanned/wrapped text produces false
+# headings: "Milestone\n1 (Capability A-C)" -> "1", "Appendix\n2: SpaceX" -> "2",
+# "C. Within 30 days" -> "C", "i i System Requirements" -> "i".
 SECTION_PATTERN = re.compile(
-    r"^\s*(?:(?:Section|Article|Clause)\s+)?"
-    r"(\d+(?:\.\d+)*|[IVXLC]+)\s*[.)\-—:]?\s+",
-    re.IGNORECASE,
+    r"^\s*(?:"
+    r"(?i:Section|Article|Clause)\s+(\d+(?:\.\d+)*|[IVXLC]+)\s*[.)\-—:]*"
+    r"|(\d+(?:\.\d+)+)\.?"
+    r"|(\d+)[.)]"
+    r")\s+"
 )
 
 PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
@@ -48,7 +55,9 @@ def hash_text(text: str) -> str:
 def detect_section_ref(text: str) -> Optional[str]:
     """Pull a section reference from the start of a block, if present."""
     match = SECTION_PATTERN.match(text)
-    return match.group(1) if match else None
+    if not match:
+        return None
+    return next(g for g in match.groups() if g is not None)
 
 
 class Chunker:
