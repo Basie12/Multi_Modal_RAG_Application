@@ -19,3 +19,6 @@ data/qdrant/
 .vscode/
 .idea/
 evaluation/results/*.json
+
+# notebook debug artifacts
+notebooks/_output/
