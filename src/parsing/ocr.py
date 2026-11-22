@@ -11,6 +11,7 @@ unconditionally, including pages with perfectly good selectable text.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -21,6 +22,35 @@ from config.settings import settings
 from logger.custom_logger import CustomLogger
 
 logger = CustomLogger().get_logger(__name__)
+
+# Token shapes for `text_quality`.
+_STRIP = "\"'.,;:!?()[]{}“”‘’«»"
+_WORD = re.compile(r"[A-Za-z]+(?:['’\-/][A-Za-z]+)*")
+_NUMBER = re.compile(r"[$€£]?\(?\d[\d,]*(?:\.\d+)*\)?(?:\(\w{1,3}\))*%?")
+# Classic OCR confusions inside a word: "miIestone", "AGREEM_ENT".
+_CONFUSED = re.compile(r"[a-z]I[a-z]|_")
+
+
+def text_quality(text: str) -> float:
+    """Share of tokens that look like real words or numbers (0..1).
+
+    A cheap, dictionary-free proxy for OCR quality. It penalises what bad
+    OCR produces: letters mixed with digits ("4tuand", "$I0,000,000",
+    "E1 Segundo"), underscores ("CO_CIAL"), capital-I-for-l ("miIestone"),
+    and stray symbols. It only makes sense for comparing two readings of
+    the same page, not as an absolute score across documents.
+    """
+    tokens = [t.strip(_STRIP) for t in text.split()]
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return 0.0
+    good = 0
+    for token in tokens:
+        if _WORD.fullmatch(token) and not _CONFUSED.search(token):
+            good += 1
+        elif _NUMBER.fullmatch(token):
+            good += 1
+    return good / len(tokens)
 
 class OcrRunner:
     """Runs Tesseract, and decides when not to."""
@@ -66,6 +96,25 @@ class OcrRunner:
         if self.min_chars <= 0:
             return True
         return len(selectable_text.strip()) < self.min_chars
+
+    @staticmethod
+    def prefer_ocr(
+        layer_text: str, ocr_text: str, margin: Optional[float] = None
+    ) -> tuple[bool, float, float]:
+        """On a scanned page, decide between its text layer and fresh OCR.
+
+        Returns (use_ocr, layer_quality, ocr_quality). Tesseract on a 2x
+        render usually beats an embedded scanner layer, and keeps printed
+        lines intact, so it wins unless it scores clearly worse, came back
+        much shorter (a failed or partial read), or failed outright.
+        """
+        margin = settings.ocr_quality_margin if margin is None else margin
+        layer_q = text_quality(layer_text)
+        if OcrRunner.is_failure_marker(ocr_text):
+            return False, layer_q, 0.0
+        ocr_q = text_quality(ocr_text)
+        too_short = len(ocr_text.strip()) < 0.5 * len(layer_text.strip())
+        return (not too_short and ocr_q >= layer_q - margin), layer_q, ocr_q
 
     # ------------------------------------------------------------
     # Execution

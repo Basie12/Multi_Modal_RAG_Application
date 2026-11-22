@@ -32,6 +32,23 @@ def normalize_text(text: str) -> str:
     return _WHITESPACE.sub(" ", text).strip()
 
 
+def page_scan_coverage(page: fitz.Page, xref: Optional[int] = None) -> float:
+    """Largest share of the page area covered by one placed image (0..1).
+
+    ~1.0 means the page is a scan. Pass `xref` to measure one image only.
+    """
+    page_area = page.rect.get_area()
+    if page_area <= 0:
+        return 0.0
+    best = 0.0
+    for info in page.get_image_info(xrefs=True):
+        if xref is not None and info.get("xref") != xref:
+            continue
+        rect = fitz.Rect(info["bbox"]) & page.rect
+        best = max(best, rect.get_area() / page_area)
+    return min(best, 1.0)
+
+
 class PageTextExtractor:
     """Extracts text per page, renders only when OCR will actually run."""
 
@@ -41,11 +58,19 @@ class PageTextExtractor:
         ocr: Optional[OcrRunner] = None,
         render_scale: Optional[float] = None,
         render_format: Optional[str] = None,
+        scan_coverage: Optional[float] = None,
+        quality_margin: Optional[float] = None,
     ):
         self.page_image_dir = Path(page_image_dir)
         self.ocr = ocr
         self.render_scale = render_scale or settings.render_scale
         self.render_format = render_format or settings.render_format
+        self.scan_coverage = (
+            scan_coverage if scan_coverage is not None else settings.ocr_scan_coverage
+        )
+        self.quality_margin = (
+            quality_margin if quality_margin is not None else settings.ocr_quality_margin
+        )
 
     def extract(self, pdf: fitz.Document, page_index: int) -> PageRecord:
         """Build a PageRecord for one page."""
@@ -68,11 +93,15 @@ class PageTextExtractor:
             ).hexdigest(),
         )
 
-        # The gate. Render and OCR only when there isn't usable text.
+        record.is_scanned = page_scan_coverage(page) >= self.scan_coverage
+
+        # The gate. Render and OCR when there is no usable text, or when the
+        # page is a scan whose text layer came from the scanner's own OCR.
         needs_ocr = self.ocr is not None and self.ocr.should_ocr(selectable_text)
+        rescan = self.ocr is not None and not needs_ocr and record.is_scanned
         record.has_selectable_text = not needs_ocr
 
-        if not needs_ocr:
+        if not (needs_ocr or rescan):
             record.ocr_skipped_reason = (
                 f"selectable_text_present ({char_count} chars)"
             )
@@ -86,6 +115,21 @@ class PageTextExtractor:
         if OcrRunner.is_failure_marker(record.ocr_text):
             logger.warning("page_ocr_unusable", page_number=page_number)
 
+        if needs_ocr:
+            record.text_source = "ocr"
+            return record
+
+        # Scanned page with a text layer: keep the better of the two.
+        use_ocr, layer_q, ocr_q = OcrRunner.prefer_ocr(
+            selectable_text, record.ocr_text, self.quality_margin
+        )
+        record.text_layer_quality = round(layer_q, 3)
+        record.ocr_quality = round(ocr_q, 3)
+        record.text_source = "ocr" if use_ocr else "text_layer"
+        if not use_ocr:
+            record.ocr_skipped_reason = (
+                f"scan_text_layer_kept (layer {layer_q:.2f} vs ocr {ocr_q:.2f})"
+            )
         return record
 
     def _render(self, page: fitz.Page, page_number: int) -> Path:

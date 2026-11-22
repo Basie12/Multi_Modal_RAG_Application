@@ -12,7 +12,7 @@ contract between stages explicit and validated.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -63,15 +63,21 @@ class PageRecord(BaseModel):
     height: float = 0.0
     page_image_path: Optional[str] = None
     page_sha256: str = ""
+    is_scanned: bool = False
+    """The page is (mostly) one image — a scan, possibly with a text layer."""
+    text_source: Literal["text_layer", "ocr"] = "text_layer"
+    """Which text `effective_text` returns."""
+    text_layer_quality: Optional[float] = None
+    ocr_quality: Optional[float] = None
 
     @property
     def effective_text(self) -> str:
-        """Selectable text if present, OCR only as a fallback.
+        """One source only: the text layer or OCR, never both.
 
         V1 concatenated both, producing near-duplicate content in a single
         embedding and diluting the vector.
         """
-        return self.text if self.has_selectable_text else self.ocr_text
+        return self.ocr_text if self.text_source == "ocr" else self.text
 
 
 class ImageRecord(BaseModel):
@@ -86,6 +92,10 @@ class ImageRecord(BaseModel):
     caption: Optional[str] = None  # populated by enrichment in Phase 6
     pages: list[int] = Field(default_factory=list)
     occurrences: int = 1
+    is_page_scan: bool = False
+    """Covers (most of) its page: a scanned page, not a figure. Not OCR'd
+    here — the page text stage OCRs the rendered page instead — and not a
+    candidate for figure captioning."""
 
     @property
     def is_repeated(self) -> bool:
