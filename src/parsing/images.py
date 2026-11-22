@@ -22,6 +22,7 @@ from config.settings import settings
 from logger.custom_logger import CustomLogger
 from src.core.models import ImageRecord
 from src.parsing.ocr import OcrRunner
+from src.parsing.page_text import page_scan_coverage
 
 logger = CustomLogger().get_logger(__name__)
 
@@ -35,8 +36,12 @@ class ImageExtractor:
         ocr: Optional[OcrRunner] = None,
         min_pixels: Optional[int] = None,
         max_aspect_ratio: Optional[float] = None,
+        scan_coverage: Optional[float] = None,
     ):
         self.image_dir = Path(image_dir)
+        self.scan_coverage = (
+            scan_coverage if scan_coverage is not None else settings.ocr_scan_coverage
+        )
         self.ocr = ocr
         self.min_pixels = (
             min_pixels if min_pixels is not None else settings.min_image_pixels
@@ -73,9 +78,10 @@ class ImageExtractor:
     ) -> list[ImageRecord]:
         """Extract images on one page. Returns only images new to this document."""
         page_number = page_index + 1
+        page = pdf[page_index]
         new_records: list[ImageRecord] = []
 
-        for image_info in pdf[page_index].get_images(full=True):
+        for image_info in page.get_images(full=True):
             xref = image_info[0]
 
             try:
@@ -114,6 +120,10 @@ class ImageExtractor:
             image_path = self.image_dir / f"img_{digest[:16]}.{image_ext}"
             image_path.write_bytes(image_bytes)
 
+            # A full-page scan is the page itself: PageTextExtractor already
+            # OCRs the rendered page, so OCRing it again here is pure cost.
+            is_page_scan = page_scan_coverage(page, xref) >= self.scan_coverage
+
             record = ImageRecord(
                 image_sha256=digest,
                 image_path=str(image_path),
@@ -121,9 +131,10 @@ class ImageExtractor:
                 width=width,
                 height=height,
                 pages=[page_number],
+                is_page_scan=is_page_scan,
                 ocr_text=(
                     self.ocr.run_on_bytes(image_bytes, hint=str(image_path))
-                    if self.ocr
+                    if self.ocr and not is_page_scan
                     else ""
                 ),
             )

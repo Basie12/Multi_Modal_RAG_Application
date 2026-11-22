@@ -30,6 +30,8 @@ Grid = list[Row]
 class TableExtractor:
     """Extracts tables and preserves enough structure to query them later."""
 
+    MAX_HEADER_CHARS = 60
+
     def __init__(self, pdf_path: str | Path):
         self.pdf_path = Path(pdf_path)
 
@@ -69,6 +71,12 @@ class TableExtractor:
         non_empty = [v for v in values if v]
         if len(set(non_empty)) != len(non_empty):
             return False, "header row has duplicate labels"
+
+        # Column names are short labels. A multi-line or long first cell is
+        # a data row in a headerless table (e.g. a milestone schedule whose
+        # first row is "Milestone #1: ... / Q3 2023").
+        if any("\n" in v or len(v) > TableExtractor.MAX_HEADER_CHARS for v in values):
+            return False, "header row looks like data (multi-line or long cell)"
 
         return True, None
 

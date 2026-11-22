@@ -72,6 +72,17 @@ class Settings(BaseSettings):
     Set to 0 to force OCR on every page (useful for A/B measurement).
     """
 
+    ocr_scan_coverage: float = Field(default=0.85, ge=0)
+    """A page whose largest image covers at least this share of the page
+    area is treated as a scan. Scans are OCR'd even when they carry a text
+    layer, because that layer usually comes from the scanner's own (often
+    old, poor) OCR. Set above 1.0 to disable and trust every text layer.
+    """
+
+    ocr_quality_margin: float = Field(default=0.05, ge=0)
+    """On a scanned page, Tesseract's text replaces the text layer unless it
+    scores more than this much lower on `text_quality` (0..1)."""
+
     ocr_language: str = "eng"
     ocr_timeout_seconds: int = Field(default=90, gt=0)
     """Per-page OCR timeout. Prevents one malformed page hanging a worker."""

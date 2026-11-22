@@ -10,7 +10,7 @@ This repository is the evolution of a single-file Streamlit prototype into a ser
 
 | Component | State | Notes |
 |---|---|---|
-| PDF parsing | **Working** | Text, conditional OCR, tables, images, clause-boundary chunking |
+| PDF parsing | **Working** | Text, scan-aware OCR, tables, images, clause-boundary chunking |
 | Configuration | **Working** | Env-driven, validated at import |
 | Structured logging | **Working** | JSON to file, readable console, context binding |
 | Ingestion → Qdrant | **Working** | Dense + sparse vectors, tenant-scoped payloads |
@@ -79,39 +79,63 @@ embedding is batch-bound, reranking is GPU-bound.
 
 ## Corpus
 
-The demo corpus is a public US government record: the **2006 NASA–SpaceX
-Commercial Orbital Transportation Services (COTS) Space Act Agreement**
-([source](https://www.nasa.gov/wp-content/uploads/2015/04/189228main_setc_nnj06ta26a.pdf)),
-stored as `data/NASA_SpaceX_COTS_Space_Act_Agreement.pdf`. It has 27 articles
-(funding, milestones, liability, IP and data rights, termination, disputes),
-a technical executive summary, a 31-milestone payment schedule, and
-success-criteria tables.
+The demo corpus is two public NASA–SpaceX Space Act Agreements, chosen so that
+both the OCR path and the table path have real work to do. `data/` holds both, and
+`IngestionPipeline.ingest_directory("data")` ingests them with `document_id` =
+file name.
 
-It is a harder input than the synthetic contract it replaced, in two specific ways:
+| | COTS (2006) | CCSC2 (2023) |
+|---|---|---|
+| File | `NASA_SpaceX_COTS_Space_Act_Agreement.pdf` | `NASA_SpaceX_CCSC2_Space_Act_Agreement_2023.pdf` |
+| Source | [nasa.gov](https://www.nasa.gov/wp-content/uploads/2015/04/189228main_setc_nnj06ta26a.pdf) | [nasa.gov SAA reading room](https://www.nasa.gov/wp-content/uploads/static/saa/domestic/38918_SpaceX_CCSC2_SAA-UA-23-38918_Baseline_signed.pdf) (SAA-UA-23-38918, signed June 2023) |
+| Kind | 48 scanned pages + a 2006 scanner OCR text layer | 24 born-digital pages |
+| Exercises | **OCR**: scan detection, text layer vs Tesseract | **Tables**: the 13-milestone Starship schedule (pp. 3–5) |
+| Parse (measured) | 48 pages → 105 chunks, OCR 48/48, 0 tables, ~36s | 24 pages → 120 chunks, OCR 0/24, 3 tables, <1s |
 
-- **Every page is a scan with a vendor OCR text layer.** The text is selectable but
-  noisy ("Capabilhy", "Un/ted"), so the OCR gate correctly skips all 48 pages, but
-  that means retrieval runs on imperfect text. BM25 suffers more from this than
-  dense embeddings.
-- **The "images" are full-page scans, not figures.** The image extractor reports
-  48 images, one per page. They should be classified as page scans instead of being
-  sent for figure captioning. This is an open item.
+**OCR gate.** OCR used to run only when a page had fewer than `OCR_MIN_CHARS`
+selectable characters. Every COTS page has a text layer, so OCR never ran and
+retrieval used the scanner's noisy text (`CO_CIAL`, `AGREEM_ENT`, `$I0,000,000`).
+Now a page whose largest image covers at least `OCR_SCAN_COVERAGE` (0.85) of it
+is treated as a scan: Tesseract re-reads the 2× render, and `OcrRunner.prefer_ocr()`
+keeps whichever reading scores better on `text_quality` (share of tokens that look
+like real words or numbers). Tesseract wins unless it scores more than
+`OCR_QUALITY_MARGIN` lower, comes back under half the length, or fails. On COTS it
+won all 48 pages. Full-page scan images are flagged `is_page_scan` and no longer
+OCR'd a second time by the image extractor, so parse time stayed flat (~36s).
 
-Parse on this document (measured): **48 pages → 136 chunks, OCR 0/48, 0 tables
-extracted, 53s**. Most of that time goes to OCR on the 48 page images. pdfplumber
-finds no tables because the table structure only exists in the scan.
+Measured effect on COTS text: dollar amounts read 41 vs 39, with 0 vs 2 malformed
+(`$I0,000,000`, `$12,3`); words per line 9.2 vs 5.3. **Measured effect on
+retrieval: none.** On the 70-question set, Recall@5 is unchanged (0.900 hybrid,
+0.944 reranked), reranked Hit@1 unchanged at 0.933, hybrid Hit@1 0.783 → 0.767
+(one question net). Dense embeddings already tolerated the noise. The value is in
+what generation quotes, not in what retrieval finds.
 
-`evaluation/golden_set.jsonl` has been rewritten for this document: 40 questions
-(34 answerable, 6 unanswerable; 16 easy, 17 medium, 7 hard), phrased the way a
-user would ask them. Each answerable item is tied to a verbatim evidence quote on
-a specific page, checked by script. The hard items need two facts combined, e.g.
-the Appendix 1 target of Q2 2008 for Demo 1 against Milestone 13, dated September
-2008, or a crew milestone dated after the agreement expires. The unanswerable items
-(liquidated damages, arbitration venue, insurance amount) were each confirmed
-absent by text search. Relevance is judged at page level, since chunk ids change
-whenever chunking changes.
+**Tables.** pdfplumber finds nothing on the COTS scan (the payment schedule is
+pixels). On CCSC2 it extracts the milestone schedule as three tables. That
+schedule has no header row, so `TableExtractor` no longer promotes a first row
+with multi-line or long (> 60 chars) cells to column names; it used to turn
+Milestone #1 into a "header".
 
-> **Retrieval and generation metrics for this corpus are pending a re-run.**
+**Golden set.** `evaluation/golden_set.jsonl` has 70 questions: the 40 COTS items
+(34 answerable, 6 unanswerable) plus 30 CCSC2 items (26 answerable, 7 of them from
+the milestone table; 4 unanswerable, including two traps: a milestone *payment*
+under an agreement with no transfer of funds, and the contents of an Appendix 2
+that is a heading with no body). Every answerable item carries a `document_id`,
+and relevance is judged by document + page. COTS questions that said "this
+agreement" now name the COTS agreement, so none is ambiguous across the two
+contracts; the COTS unanswerables are phrased as "either agreement" and were
+checked against CCSC2 too.
+
+| Retrieval-only, 70 questions | Recall@5 | Hit@1 | MRR | COTS Recall@5 | CCSC2 Recall@5 |
+|---|---|---|---|---|---|
+| Hybrid (RRF) | 0.900 | 0.767 | 0.850 | 0.941 | 0.846 |
+| Hybrid + rerank | 0.944 | 0.933 | 0.954 | 0.941 | 0.949 |
+
+Reranking matters more on CCSC2 (0.846 → 0.949 Recall@5): its pages share a
+long running header and boilerplate, so fused ranking alone mixes them up. The
+one miss in both configs is a COTS question (assignment, `eval_020`).
+
+> **Generation metrics for this corpus are pending a run with `USE_LLM`.**
 > The figures below were measured on the previous corpus and are kept as a record
 > of the design decisions they drove.
 
@@ -309,7 +333,7 @@ verdict, retrieval and generation latency, token counts.
 ### Upload
 
 ```bash
-curl -F "file=@data/NASA_SpaceX_COTS_Space_Act_Agreement.pdf" localhost:8000/v1/documents
+curl -F "file=@data/NASA_SpaceX_CCSC2_Space_Act_Agreement_2023.pdf" localhost:8000/v1/documents
 curl localhost:8000/v1/documents/jobs/<job_id>
 ```
 
@@ -370,8 +394,8 @@ fails in ways that look like a retrieval quality problem rather than a config
 error. `ensure_collection` compares the live collection's width against the
 configured embedder's and raises with both numbers.
 
-**OCR is a fallback, never a supplement.** Where selectable text exists, OCR
-output is discarded rather than concatenated. Concatenating both puts
+**OCR replaces, never supplements.** A page gets one text source: the text layer
+or OCR (`PageRecord.text_source`), never both concatenated. Concatenating both puts
 near-duplicate content into one embedding and dilutes the vector.
 
 **Retrieve on text, generate on pixels.** Images are retrieved via captions and

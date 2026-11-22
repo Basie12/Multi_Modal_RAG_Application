@@ -306,8 +306,7 @@ class IngestionPipeline:
 
 if __name__ == "__main__":
     pipeline = IngestionPipeline()
-    result = pipeline.ingest(
-        settings.data_dir / "NASA_SpaceX_COTS_Space_Act_Agreement.pdf"
-    )
-    print()
-    print(result.summary())
+    # The demo corpus: every PDF in data/ (COTS 2006 scan + CCSC2 2023).
+    for result in pipeline.ingest_directory(settings.data_dir):
+        print()
+        print(result.summary())

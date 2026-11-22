@@ -227,7 +227,7 @@ class Chunker:
                 continue
 
             content_type = (
-                ContentType.PAGE_OCR if page.ocr_applied else ContentType.TEXT
+                ContentType.PAGE_OCR if page.text_source == "ocr" else ContentType.TEXT
             )
             for piece in self._split_text(text):
                 chunks.append(
@@ -235,7 +235,7 @@ class Chunker:
                         piece,
                         page.page_number,
                         content_type,
-                        {"ocr_applied": page.ocr_applied},
+                        {"ocr_applied": page.ocr_applied, "text_source": page.text_source},
                     )
                 )
         return chunks
