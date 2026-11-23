@@ -57,9 +57,9 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | API | **Working** | Upload, presigned commit, job status, chat, streamed chat, search-only, health |
 | Containers | **Working** | Compose: api, worker, redis, qdrant, minio (+ bucket init), postgres |
 | Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
-| Tests + CI | **Working** | 58 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 68 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
-| Abstention | **Mis-tuned** | Implemented, but the threshold never fires — see [Known issues](#known-issues) |
+| Abstention | **Calibrated** | Threshold measured on all 60 questions (0.60); catches off-topic questions only — see [Abstention](#abstention) |
 | Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
 
 ---
@@ -128,8 +128,8 @@ with a job id; everything expensive happens in the worker.
    caller's tenant filter.
 2. **Rerank**: the cross-encoder reads question and chunk together and reorders
    the top `RERANK_TOP_N` (50).
-3. **Abstain?** If the top rerank score is below `ABSTAIN_THRESHOLD`, refuse
-   without calling the model (currently never fires — see Known issues).
+3. **Abstain?** If the top rerank score is below `ABSTAIN_THRESHOLD` (0.60,
+   calibrated — see [Abstention](#abstention)), refuse without calling the model.
 4. **Build context** (`src/generation/context_builder.py`): the top
    `CONTEXT_TOP_K` (6) chunks become numbered sources `[1]…[n]`; table chunks are
    hydrated to the full table; image chunks (and scanned pages) carry the image
@@ -200,8 +200,43 @@ Relevance is judged by document + page.
   (Phase 6).
 - **Generation metrics on this corpus are not measured yet.** A full run with an
   LLM (`evaluation.runner run` without `--retrieval-only`) is what produces
-  citation coverage, abstention and false-answer rates; see
-  [Evaluation](#evaluation).
+  citation coverage and the model's own refusals; see [Evaluation](#evaluation).
+
+### Abstention
+
+`RetrievalService` refuses without calling the LLM when the top rerank score is
+below `ABSTAIN_THRESHOLD`. The threshold is **calibrated on all 60 golden
+questions** (`python -m evaluation.runner calibrate`, notebook §11), not guessed.
+
+| Group | Top rerank score |
+|---|---|
+| Unanswerable (8) | 0.580 · 0.626 · 0.642 · 0.656 · 0.680 · 0.712 · 0.725 · 0.728 |
+| Answerable, evidence retrieved (51) | 0.614 – 0.731 (49 of them ≥ 0.69) |
+| Answerable, evidence not retrieved (1) | 0.566 (`eval_009`) |
+
+The score separates the groups only moderately (AUC 0.84). Thresholds compared:
+
+| Threshold | Unanswerable caught | Answerable refused | …with evidence in context |
+|---|---|---|---|
+| 0.35 (old) | 0 / 8 | 0 | 0 |
+| **0.60 (current)** | **1 / 8** | **1** | **0** |
+| 0.65 | 3 / 8 | 3 | 2 |
+| 0.70 | 5 / 8 | 4 | 3 |
+
+**Rule:** the highest threshold that never refuses an answerable question whose
+evidence reached the model's context. Abstention runs before generation, so a
+false refusal there discards evidence the model already had. At 0.60 the
+off-topic arbitration question is refused, and so is `eval_009`, whose evidence
+retrieval never finds. Retrieval-only eval: correct abstention 0.125, missed-answer
+rate 0.019, retrieval metrics unchanged.
+
+**What it cannot do:** the three trap questions (a per-gigabyte price, a Gbps data
+rate, an empty Appendix 2) score 0.71–0.73, like real answers, because the sources
+discuss exactly those topics. The reranker measures topical relevance, not whether
+the answer is present; those refusals are the model's job (system prompt + citation
+check), and measuring them needs a run with generation.
+
+Recalibrate whenever the corpus, the reranker or `CONTEXT_TOP_K` changes.
 
 ---
 
@@ -425,8 +460,9 @@ chunking changes. Each relevant page is credited once.
 | nDCG@5 | Ranking quality of the top 5, relevant pages credited once |
 | MRR | 1 / rank of the first relevant hit |
 | Hit@1 | Top result is relevant |
-| Correct abstention | Unanswerable questions the system refused (needs generation) |
-| False-answer rate | Unanswerable questions it answered anyway (needs generation) |
+| Correct abstention | Unanswerable questions the system refused. Retrieval-only runs count the threshold only; model refusals need generation |
+| False-answer rate | Unanswerable questions it answered anyway (same caveat) |
+| Missed-answer rate | Answerable questions it refused |
 | Citation coverage | Share of factual answer sentences carrying a valid citation (needs generation) |
 
 ### Running it
@@ -444,7 +480,13 @@ python -m evaluation.runner run --config-id bedrock_full --qdrant-path ./data/qd
 
 # compare saved runs
 python -m evaluation.runner compare evaluation/results/hybrid_*.json evaluation/results/hybrid_rerank_*.json
+
+# recompute ABSTAIN_THRESHOLD from the golden set (needs sentence-transformers, ~4 min)
+python -m evaluation.runner calibrate --qdrant-path ./data/qdrant
 ```
+
+`calibrate` prints the score distribution, AUC, a threshold sweep and the
+suggested value, and saves the per-question scores to `evaluation/results/`.
 
 Omit `--qdrant-path` to evaluate against the Qdrant server at `QDRANT_URL` (the
 Docker stack). Results are written to `evaluation/results/` (git-ignored) with
@@ -481,7 +523,7 @@ validated at import). Run `python config/settings.py` to print what resolved.
 | `DENSE_TOP_K` / `SPARSE_TOP_K` / `RRF_K` | `100` / `100` / `60` | Candidate lists and fusion constant |
 | `RERANK_TOP_N` | `50` | Candidates the cross-encoder reorders; the main latency knob |
 | `CONTEXT_TOP_K` | `6` | Sources passed to the model |
-| `ABSTAIN_THRESHOLD` | `0.35` | Refuse below this top rerank score (mis-tuned, see Known issues) |
+| `ABSTAIN_THRESHOLD` | `0.60` | Refuse below this top rerank score. Calibrated with `evaluation.runner calibrate`; recalibrate when the corpus or reranker changes |
 | `LLM_PROVIDER` | auto | `bedrock` / `anthropic` / `openai`; auto-detect, else offline echo stub |
 | `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-4-6` | Bedrock inference profile |
 | `GENERATION_MODEL` / `LLM_API_KEY` | — | Model and key for Anthropic / OpenAI |
@@ -498,7 +540,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                                     # 58 tests, ~1 s, no Tesseract, server or network needed
+pytest -q                                                     # 68 tests, ~1 s, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82                 # the same lint CI runs
 ```
 
@@ -508,6 +550,7 @@ ruff check . --isolated --select E9,F63,F7,F82                 # the same lint C
 | `tests/test_ocr_gate.py` | Scan detection on in-memory PDFs, `text_quality`, text layer vs OCR choice, `effective_text` |
 | `tests/test_tables.py` | Header promotion vs headerless tables |
 | `tests/test_tenant_isolation.py` | Two tenants ingesting the same contract (same `document_id` and `version_id`): both keep their chunks, dense and hybrid search return only the caller's tenant, version flips stay in their tenant, point ids differ across tenants and workspaces, a missing tenant raises. Runs on an in-memory Qdrant |
+| `tests/test_calibration.py` | Threshold selection rule, sweep and AUC on synthetic scores |
 | `tests/test_ingestion.py` | Dedupe by file content: identical bytes skipped before parsing (also under a new name); an amended file under the same name re-indexed and its old chunks removed; legacy chunks without a hash replaced; dedupe and cleanup stay inside their tenant and workspace. Fake parser and embedder, in-memory Qdrant |
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`:
@@ -639,22 +682,16 @@ text differ. The cache is in memory, so it resets with the process.
 
 ## Known issues
 
-**Abstention never fires.** `ABSTAIN_THRESHOLD` is 0.35, but
-`bge-reranker-v2-m3` outputs a sigmoid whose top score floors well above it: on
-this corpus the lowest top score across 16 test questions (8 unanswerable) was
-**0.58**, so 0 of 16 abstained. Refusals come from the model declining in its own
-words, not from the threshold. The answerable and unanswerable score ranges
-overlap, so no single threshold separates them cleanly; calibrating means picking
-from the measured distribution (notebook §11).
-
-**`false_answer_rate` reads 1.000 in retrieval-only runs.** `--retrieval-only`
-skips generation, where abstention lives, so the abstention metrics have nothing
-to measure. It is a harness artifact, not a result.
+**Abstention only catches off-topic questions.** The calibrated threshold (0.60)
+refuses 1 of 8 unanswerable questions without refusing any answerable one whose
+evidence was retrieved; the rest, including all three traps, score like real
+answers and reach the model. See [Abstention](#abstention). Measuring the model's
+own refusals needs a run with generation, not yet done on this corpus.
 
 **The Docker images run without reranking.** Neither Dockerfile installs
 `sentence-transformers`, and `build_reranker` falls back to a no-op with a
 warning. The stack therefore serves fused order (the "Hybrid" row in
-[Results](#results)) and cannot abstain. Adding it pulls torch (~2 GB) into the
+[Results](#results)) and never abstains. Adding it pulls torch (~2 GB) into the
 image.
 
 **Authentication is a placeholder.** Outside `ENVIRONMENT=local`, any bearer
@@ -764,7 +801,7 @@ Notebook §14 lists every placeholder module and its planned purpose.
 | 3 | Async ingestion: queue, worker, object storage | ✅ |
 | 3.5 | Evaluation harness and recorded baseline | ✅ |
 | 4 | Token verification, RBAC filtering, audit log, tenant leak test in CI | partial (leak tests ✅) |
-| 5 | Hybrid + reranking, abstention threshold | ✅ / mis-tuned |
+| 5 | Hybrid + reranking, abstention threshold | ✅ (threshold calibrated) |
 | 6 | Vision captions, table intelligence (SQL over tables), bbox citations | partial |
 | 6.5 | Effective-dated versioning, incremental re-ingestion | — |
 | 7 | Tracing, dashboards, cost attribution, **eval regression gate** | next (CI for tests ✅) |

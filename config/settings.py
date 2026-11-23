@@ -166,7 +166,17 @@ class Settings(BaseSettings):
     rrf_k: int = Field(default=60, gt=0)
     rerank_top_n: int = Field(default=50, gt=0)
     context_top_k: int = Field(default=6, gt=0)
-    abstain_threshold: float = Field(default=0.35, ge=0, le=1)
+    abstain_threshold: float = Field(default=0.60, ge=0, le=1)
+    """Refuse without calling the LLM when the top rerank score is below this.
+
+    Calibrated, not guessed: `python -m evaluation.runner calibrate` measures
+    the score of every golden question and suggests the highest value that
+    never refuses an answerable question whose evidence was retrieved. On the
+    current corpus (bge-reranker-v2-m3, 60 questions) that is 0.60: it catches
+    1 of 8 unanswerable questions and refuses only `eval_009`, whose evidence
+    retrieval does not find. The old 0.35 sat below every score (floor 0.57)
+    and never fired. Recalibrate when the corpus or reranker changes.
+    """
 
     # ------------------------------------------------------------
     # Infrastructure — Phase 3+ (unset is fine until then)
