@@ -382,6 +382,16 @@ def _has_aws_credentials() -> bool:
 # ------------------------------------------------------------
 
 
+def sent_citations(citations: list[Citation], context) -> list[Citation]:
+    """The citations whose source text actually went into the prompt.
+
+    Derived from the markers on the built text blocks rather than from a
+    count, so extra text blocks (notes, image captions) cannot shift it.
+    """
+    sent = {b.marker for b in context.blocks if b.kind == "text" and b.marker is not None}
+    return [c for c in citations if c.marker in sent]
+
+
 class GenerationService:
     """Answers questions over the indexed corpus, with citations."""
 
@@ -426,9 +436,24 @@ class GenerationService:
         if not retrieval.reranked:
             degraded.append("results not reranked")
 
-        citations = build_citations(retrieval.chunks)
+        retrieved = build_citations(retrieval.chunks)
         self.context_builder.include_images = include_images
-        context = self.context_builder.build(retrieval.chunks, citations)
+        context = self.context_builder.build(retrieval.chunks, retrieved)
+
+        # Only sources the model actually received are citable. The builder
+        # stops adding sources when the text budget runs out (hydrated tables
+        # are long), so the last ones can be dropped; a marker pointing at a
+        # dropped source must count as invalid, and the source must not be
+        # listed under the answer.
+        citations = sent_citations(retrieved, context)
+        sent_markers = {c.marker for c in citations}
+        dropped = [c.marker for c in retrieved if c.marker not in sent_markers]
+        if dropped:
+            logger.warning("sources_dropped_from_context", markers=dropped)
+            degraded.append(
+                f"{len(dropped)} source(s) dropped to fit the context budget: "
+                + ", ".join(f"[{m}]" for m in dropped)
+            )
 
         if context.images_skipped:
             degraded.append(f"{context.images_skipped} image(s) unavailable")
