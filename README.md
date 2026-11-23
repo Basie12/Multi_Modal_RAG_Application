@@ -57,7 +57,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | API | **Working** | Upload, presigned commit, job status, chat, streamed chat, search-only, health |
 | Containers | **Working** | Compose: api, worker, redis, qdrant, minio (+ bucket init), postgres |
 | Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
-| Tests + CI | **Working** | 68 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 78 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
 | Abstention | **Calibrated** | Threshold measured on all 60 questions (0.60); catches off-topic questions only — see [Abstention](#abstention) |
 | Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
@@ -136,8 +136,9 @@ with a job id; everything expensive happens in the worker.
    itself.
 5. **Generate** (`src/generation/service.py`) with a system prompt that requires
    a citation on every factual claim and a refusal when the sources are silent.
-6. **Verify** (`src/generation/citations.py`): every `[n]` must point at a real
-   source; citation coverage is the share of factual sentences that cite one.
+6. **Verify** (`src/generation/citations.py`): every `[n]` must point at a source
+   the model actually received; citation coverage is the share of factual
+   sentences that cite one.
 
 ---
 
@@ -540,7 +541,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                                     # 68 tests, ~1 s, no Tesseract, server or network needed
+pytest -q                                                     # 78 tests, ~1 s, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82                 # the same lint CI runs
 ```
 
@@ -551,6 +552,7 @@ ruff check . --isolated --select E9,F63,F7,F82                 # the same lint C
 | `tests/test_tables.py` | Header promotion vs headerless tables |
 | `tests/test_tenant_isolation.py` | Two tenants ingesting the same contract (same `document_id` and `version_id`): both keep their chunks, dense and hybrid search return only the caller's tenant, version flips stay in their tenant, point ids differ across tenants and workspaces, a missing tenant raises. Runs on an in-memory Qdrant |
 | `tests/test_calibration.py` | Threshold selection rule, sweep and AUC on synthetic scores |
+| `tests/test_generation.py` | Citations cover only sources sent to the model: when the context budget drops a source, its marker is invalid, it is not listed under the answer (cited, uncited or failed generation), and the drop is reported as degraded |
 | `tests/test_ingestion.py` | Dedupe by file content: identical bytes skipped before parsing (also under a new name); an amended file under the same name re-indexed and its old chunks removed; legacy chunks without a hash replaced; dedupe and cleanup stay inside their tenant and workspace. Fake parser and embedder, in-memory Qdrant |
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`:
@@ -666,6 +668,14 @@ chunking config, which would make the golden set useless for exactly the
 comparisons it exists for. Each relevant page is credited once — crediting it
 per matching chunk produced nDCG above 1.0.
 
+**Only sources the model received are citable.** The context builder has a
+24,000-character text budget and stops adding sources when it runs out, so with
+long hydrated tables the last of the `CONTEXT_TOP_K` sources can be dropped.
+Citations are built from the markers actually sent, not from what retrieval
+returned: a `[n]` pointing at a dropped source is reported as invalid, a dropped
+source is never listed under the answer, and the answer's `degraded` list names
+what was dropped (`sources_dropped_from_context` in the logs).
+
 **A cited sentence is never tested for refusal wording.** Coverage used to drop
 any sentence matching a refusal pattern, including "…per clause 11.4 [1], but no
 clause specifies X", scoring a fully grounded answer 0.00. Coverage over zero
@@ -708,6 +718,12 @@ boundaries, not which text is indexed.
 **Comparisons across tables are out of reach.** "Which milestone pays the most?"
 needs all ten CSP table pages at once; page-level retrieval returns some of them.
 This is `eval_009`, the only miss with reranking.
+
+**Hydrated tables crowd out sources.** Table chunks are retrieved by a compact
+summary but sent to the model as the full table, and the CSP milestone tables run
+to thousands of characters each. On table-heavy questions the 24,000-character
+budget fills after about five sources and the rest are dropped (reported as
+`degraded`, never cited). Sending only the relevant rows would fix the cause.
 
 **Compose hard-codes `EMBEDDING_MODEL`.** It is a literal in
 `docker/docker-compose.yml`, not `${EMBEDDING_MODEL}`, so changing `.env` has no
