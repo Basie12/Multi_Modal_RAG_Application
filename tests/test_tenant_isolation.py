@@ -78,16 +78,21 @@ def both(repo: QdrantRepository) -> QdrantRepository:
 
 
 def test_point_id_differs_across_tenants():
-    assert point_id(A, VERSION, 1, 0) != point_id(B, VERSION, 1, 0)
+    assert point_id(A, WS, VERSION, 1, 0) != point_id(B, WS, VERSION, 1, 0)
 
 
-def test_point_id_is_stable_within_a_tenant():
-    assert point_id(A, VERSION, 1, 0) == point_id(A, VERSION, 1, 0)
+def test_point_id_differs_across_workspaces():
+    assert point_id(A, "ws_legal", VERSION, 1, 0) != point_id(A, "ws_finance", VERSION, 1, 0)
 
 
-def test_point_id_requires_a_tenant():
+def test_point_id_is_stable_within_a_scope():
+    assert point_id(A, WS, VERSION, 1, 0) == point_id(A, WS, VERSION, 1, 0)
+
+
+@pytest.mark.parametrize("tenant, workspace", [("", WS), (A, "")])
+def test_point_id_requires_tenant_and_workspace(tenant, workspace):
     with pytest.raises(ValueError):
-        point_id("", VERSION, 1, 0)
+        point_id(tenant, workspace, VERSION, 1, 0)
 
 
 # ------------------------------------------------------------

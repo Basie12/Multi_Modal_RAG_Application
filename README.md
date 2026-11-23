@@ -49,7 +49,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | Configuration | **Working** | Env-driven (`.env` + environment), validated at import |
 | Structured logging | **Working** | structlog; readable console locally, JSON when deployed |
 | Ingestion → Qdrant | **Working** | Dense + sparse named vectors, tenant-scoped payloads, embedding cache |
-| Tenant isolation | **Enforced, tested** | One repository builds every filter; a search without a tenant filter raises; point ids are per tenant |
+| Tenant isolation | **Enforced, tested** | One repository builds every filter; a search without a tenant filter raises; point ids are per tenant and workspace |
 | Retrieval | **Working** | Dense + sparse, RRF fusion, `bge-reranker-v2-m3` cross-encoder |
 | Generation | **Working** | Bedrock Converse / Anthropic / OpenAI, numbered citations, coverage check |
 | Object storage | **Working** | Content-addressed S3 / MinIO, presigned upload |
@@ -57,7 +57,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | API | **Working** | Upload, presigned commit, job status, chat, streamed chat, search-only, health |
 | Containers | **Working** | Compose: api, worker, redis, qdrant, minio (+ bucket init), postgres |
 | Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
-| Tests + CI | **Working** | 46 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 58 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
 | Abstention | **Mis-tuned** | Implemented, but the threshold never fires — see [Known issues](#known-issues) |
 | Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
@@ -498,7 +498,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                                     # 46 tests, ~1 s, no Tesseract, server or network needed
+pytest -q                                                     # 58 tests, ~1 s, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82                 # the same lint CI runs
 ```
 
@@ -507,14 +507,15 @@ ruff check . --isolated --select E9,F63,F7,F82                 # the same lint C
 | `tests/test_parsing.py` | Clause-heading detection: real headings vs wrapped lines, OCR noise, sub-item letters |
 | `tests/test_ocr_gate.py` | Scan detection on in-memory PDFs, `text_quality`, text layer vs OCR choice, `effective_text` |
 | `tests/test_tables.py` | Header promotion vs headerless tables |
-| `tests/test_tenant_isolation.py` | Two tenants ingesting the same contract (same `document_id` and `version_id`): both keep their chunks, dense and hybrid search return only the caller's tenant, version flips stay in their tenant, a missing tenant raises. Runs on an in-memory Qdrant |
+| `tests/test_tenant_isolation.py` | Two tenants ingesting the same contract (same `document_id` and `version_id`): both keep their chunks, dense and hybrid search return only the caller's tenant, version flips stay in their tenant, point ids differ across tenants and workspaces, a missing tenant raises. Runs on an in-memory Qdrant |
+| `tests/test_ingestion.py` | Dedupe by file content: identical bytes skipped before parsing (also under a new name); an amended file under the same name re-indexed and its old chunks removed; legacy chunks without a hash replaced; dedupe and cleanup stay inside their tenant and workspace. Fake parser and embedder, in-memory Qdrant |
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`:
 Python 3.12, `pip install -r requirements.txt`, ruff (crash-class rules only —
 the full rule set has a backlog of style findings), then pytest.
 
-`test_ingestion.py` and `test_retrieval.py` exist with docstrings only;
-end-to-end ingestion and reranked-retrieval tests are the next to write.
+`test_retrieval.py` exists with a docstring only; a reranked-retrieval test is
+the next to write.
 
 ---
 
@@ -528,8 +529,12 @@ end-to-end ingestion and reranked-retrieval tests are the next to write.
 4. To evaluate, add questions to `evaluation/golden_set.jsonl` with
    `expected_source.document_id` set to the new file name, and name the document
    in each question when another document could answer it too.
-5. If you remove documents, delete `data/qdrant` (or the collection) and
-   re-ingest; the index is not pruned automatically.
+5. **Updating a document**: ingest the new file under the same file name. It is
+   re-indexed and its old chunks are removed. Re-ingesting an unchanged file is a
+   no-op (`DEDUPLICATED`, nothing parsed), even under a different file name.
+6. **Removing a document**: deletion is not automatic. Delete `data/qdrant` (or
+   the collection) and re-ingest the rest, or call
+   `QdrantRepository.delete_document(tenant_id, document_id)`.
 
 ---
 
@@ -550,16 +555,27 @@ context and rejects a `source_uri` outside it.
 
 **Object storage, not local disk.** API and worker are separate tasks on
 separate hosts, so a file on local disk is invisible to the process that parses
-it. Keys are content-addressed as `{tenant_id}/originals/{sha256}.pdf`, so
-re-uploading an identical contract costs one hash, not a parse and re-embed.
+it. Keys are content-addressed as `{tenant_id}/originals/{sha256}.pdf`, so an
+identical re-upload is stored once.
 
-**Point ids are per tenant.** A point's id is a UUID derived from
-`tenant_id | version_id | page | chunk_no`, so re-ingesting a document upserts in
-place (retries are safe) while two tenants with the same contract never collide.
-`version_id` comes from the file name and content hash, so it is *not* unique
-across tenants; ids built from it alone let a second tenant's upload overwrite
-the first tenant's points and re-stamp them as its own. The same rule applies to
-`set_version_current`, which only flips points inside the caller's tenant.
+**Ingestion dedupes on file content, not file name.** The pipeline hashes the
+file first (milliseconds) and looks for a current chunk with that
+`content_sha256` in the same tenant and workspace. If one exists the job is
+`DEDUPLICATED`: no parse, no OCR, no embedding, even if the file arrived under a
+new name. Matching on content is what lets an amended contract saved under the
+same file name through: it is re-indexed, then that document's chunks from any
+other file hash are deleted. New chunks are written before old ones are removed,
+so the document is never missing from search. The scope matters: a file indexed
+in another workspace is invisible to this one, so it is indexed again there.
+
+**Point ids are per tenant and workspace.** A point's id is a UUID derived from
+`tenant_id | workspace_id | version_id | page | chunk_no`, so re-ingesting a
+document upserts in place (retries are safe) while the same contract in two
+tenants, or two workspaces, never collides. `version_id` comes from the file name
+and content hash, so it is *not* unique across scopes; ids built from it alone let
+a second upload overwrite the first scope's points and re-stamp them as its own.
+The same rule applies to `set_version_current` and `delete_stale_versions`, which
+only touch points inside the caller's scope.
 
 **Hybrid retrieval is wired from the first ingest.** The collection is created
 with named `dense` and `sparse` vectors because Qdrant cannot add a named vector
@@ -612,9 +628,12 @@ any sentence matching a refusal pattern, including "…per clause 11.4 [1], but 
 clause specifies X", scoring a fully grounded answer 0.00. Coverage over zero
 factual sentences is 1.0: a correct abstention is not an ungrounded answer.
 
-**Embeddings are cached by content hash.** Boilerplate repeats across a
-portfolio; the same clause is embedded once (50% hit rate measured when one
-document was re-ingested under a second tenant).
+**Embeddings are cached by chunk text.** An identical chunk (same text, including
+its document/page prefix) is embedded once per process: re-embedding a document,
+or ingesting the same file for a second tenant, reuses the vectors (50% hit rate
+measured in that case). Similar clauses in *different* contracts are not shared:
+the prefix and small wording differences ("Participant" vs "Partner") make their
+text differ. The cache is in memory, so it resets with the process.
 
 ---
 
@@ -673,9 +692,10 @@ cells from the top.
 index still holds the old chunks or vector width. Delete `data/qdrant` (local) or
 the collection (server) and re-ingest.
 
-**Duplicate results after upgrading past the per-tenant point id change.** Indexes
-built before it use the old ids, so re-ingesting writes new points next to the
-old ones. Recreate the collection (or delete `data/qdrant`) and re-ingest once.
+**Duplicate results after upgrading past the point id changes.** Point ids now
+include tenant and workspace, and chunks carry a `content_sha256`. An index built
+before these changes uses the old ids, so recreate the collection (or delete
+`data/qdrant`) and re-ingest once.
 
 **Docker: settings from `.env` are ignored.** Pass `--env-file .env`; Compose
 otherwise reads `docker/.env`.

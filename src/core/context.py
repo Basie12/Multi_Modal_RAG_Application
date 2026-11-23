@@ -69,6 +69,9 @@ class IngestContext(BaseModel):
     counterparty: Optional[str] = None
     effective_from: Optional[int] = None
     effective_to: Optional[int] = None
+    content_sha256: Optional[str] = None
+    """SHA-256 of the source file. Set by the ingestion pipeline; the
+    dedupe check and stale-version cleanup key on it."""
 
     def payload_fields(self) -> dict:
         """The tenancy portion of a Qdrant point payload."""
@@ -83,6 +86,7 @@ class IngestContext(BaseModel):
             "counterparty": self.counterparty,
             "effective_from": self.effective_from,
             "effective_to": self.effective_to,
+            "content_sha256": self.content_sha256,
         }
 
 

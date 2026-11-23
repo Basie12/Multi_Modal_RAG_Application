@@ -16,6 +16,7 @@ not a full re-parse.
 
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
 from enum import Enum
@@ -25,13 +26,22 @@ from typing import Optional
 from config.settings import settings
 from exception.custom_exception import DocumentPortalException
 from logger.custom_logger import CustomLogger, bind_context, clear_context
-from src.core.context import IngestContext, single_tenant
+from src.core.context import IngestContext, UserContext, single_tenant
 from src.core.models import ParseResult
 from src.ingestion.embedder import CachedEmbedder, build_embedder
 from src.parsing import ComplexPDFParser
 from src.repositories.qdrant_repo import QdrantRepository
 
 logger = CustomLogger().get_logger(__name__)
+
+
+def file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """SHA-256 of a file's bytes, streamed."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 class JobState(str, Enum):
@@ -153,26 +163,30 @@ class IngestionPipeline:
 
             self._ensure_collection()
 
-            # --- Parse (content hash comes back with the result) ---
-            logger.info("ingestion_stage", state=JobState.PARSING.value)
-            parser = ComplexPDFParser(pdf_path=pdf_path)
-            parse_result = parser.parse(save_output=save_parse_output)
+            # --- Deduplicate on the file's bytes, before any parsing ---
+            # Hashing takes milliseconds; parsing (and OCR) can take minutes.
+            content_sha256 = file_sha256(pdf_path)
+            ctx = ctx.model_copy(update={"content_sha256": content_sha256})
 
-            # --- Deduplicate: identical content, already indexed ---
-            if skip_if_indexed and self._already_indexed(ctx, parse_result):
+            existing = (
+                self._already_indexed(ctx, content_sha256) if skip_if_indexed else None
+            )
+            if existing:
                 elapsed = time.perf_counter() - started
                 logger.info(
                     "ingestion_deduplicated",
                     state=JobState.DEDUPLICATED.value,
-                    content_sha256=parse_result.content_sha256[:16],
+                    content_sha256=content_sha256[:16],
+                    existing_document_id=existing,
                 )
                 return IngestionResult(
-                    job_id,
-                    JobState.DEDUPLICATED,
-                    ctx,
-                    parse_result,
-                    elapsed=elapsed,
+                    job_id, JobState.DEDUPLICATED, ctx, elapsed=elapsed
                 )
+
+            # --- Parse ---
+            logger.info("ingestion_stage", state=JobState.PARSING.value)
+            parser = ComplexPDFParser(pdf_path=pdf_path)
+            parse_result = parser.parse(save_output=save_parse_output)
 
             if not parse_result.chunks:
                 return self._fail(
@@ -195,6 +209,16 @@ class IngestionPipeline:
                 dense_vectors=dense,
                 sparse_vectors=sparse,
                 ctx=ctx,
+            )
+
+            # A changed file under an existing document_id replaces the old
+            # version. The new chunks are already written, so the document is
+            # never missing from search; now drop everything else.
+            self.repository.delete_stale_versions(
+                tenant_id=ctx.tenant_id,
+                workspace_id=ctx.workspace_id,
+                document_id=ctx.document_id,
+                keep_content_sha256=content_sha256,
             )
 
             # Pages that failed OCR leave the document searchable but flagged.
@@ -238,28 +262,24 @@ class IngestionPipeline:
     # Helpers
     # ------------------------------------------------------------
 
-    def _already_indexed(self, ctx: IngestContext, parse: ParseResult) -> bool:
-        """True when this exact content hash is already in the index."""
-        try:
-            from src.core.context import UserContext
+    def _already_indexed(self, ctx: IngestContext, content_sha256: str) -> Optional[str]:
+        """document_id already holding a file with these exact bytes, or None.
 
+        Scoped to the tenant *and* workspace: a file indexed in another
+        workspace is not visible to this one, so it must be indexed again.
+        Matches on content, not name, so an amended contract saved under the
+        same file name is re-indexed, and the same file under a new name is
+        not. A failed lookup means "not indexed": a wasted re-index is
+        cheaper than a silently skipped document.
+        """
+        try:
             probe = UserContext(
                 tenant_id=ctx.tenant_id, workspace_ids=[ctx.workspace_id]
             )
-            existing = self.repository.count(probe)
-            if existing == 0:
-                return False
-
-            hits = self.repository.search(
-                ctx=probe,
-                dense_vector=[0.0] * self.embedder.dimension,
-                limit=1,
-                document_ids=[ctx.document_id],
-            )
-            return bool(hits)
+            return self.repository.find_document_by_content(probe, content_sha256)
         except Exception as exc:
-            logger.debug("dedupe_check_skipped", error=str(exc))
-            return False
+            logger.warning("dedupe_check_failed", error=str(exc))
+            return None
 
     def _fail(
         self,
