@@ -407,6 +407,44 @@ def cmd_compare(args) -> None:
     print(compare(summaries))
 
 
+def cmd_calibrate(args) -> None:
+    """Measure top rerank scores on the golden set and suggest ABSTAIN_THRESHOLD."""
+    from evaluation.calibration import report, score_rows
+    from src.core.context import system_context
+
+    retrieval, _ = build_services(
+        collection=args.collection, qdrant_path=args.qdrant_path,
+        enable_rerank=True, offline=args.offline,
+    )
+    if getattr(retrieval.reranker, "name", "none") == "none":
+        sys.exit("No reranker loaded (install sentence-transformers): abstention "
+                 "only runs on reranked results, so there is nothing to calibrate.")
+
+    items = load_golden_set()
+    started = time.perf_counter()
+    rows = score_rows(retrieval, items, system_context(), top_k=args.top_k)
+    result = report(rows, current=settings.abstain_threshold)
+    result.update(reranker=settings.reranker_model, embedding_model=settings.embedding_model,
+                  golden_set_version=golden_set_version(), top_k=args.top_k)
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    path = RESULTS_DIR / f"calibration_{stamp}.json"
+    path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+
+    print(f"\n{result['n']} questions ({result['unanswerable']} unanswerable) · "
+          f"AUC {result['auc']:.3f} (1.0 = separable, 0.5 = noise)\n")
+    print("  threshold | unanswerable caught | answerable refused (evidence was in context)")
+    for p in result["sweep"]:
+        mark = "  <- current" if p["threshold"] == result["current_threshold"] else (
+            "  <- suggested" if p["threshold"] == result["suggested_threshold"] else "")
+        print(f"  {p['threshold']:9.4f} | {p['unanswerable_caught']:2d}/{result['unanswerable']:<16d} | "
+              f"{p['answerable_refused']:2d} ({p['refused_with_evidence']}){mark}")
+    print(f"\n  suggested ABSTAIN_THRESHOLD={result['suggested_threshold']}  "
+          f"(highest value that refuses no answerable question whose evidence was retrieved)")
+    print(f"  {time.perf_counter() - started:.0f}s · saved to {path.relative_to(PROJECT_ROOT)}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Golden-set evaluation.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -428,6 +466,13 @@ def main() -> None:
     p.add_argument("--strict", action="store_true", help="Match on chunk IDs.")
     p.add_argument("--offline", action="store_true")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("calibrate", help="Suggest ABSTAIN_THRESHOLD from rerank scores.")
+    p.add_argument("--collection")
+    p.add_argument("--qdrant-path", help="Local Qdrant path, e.g. ./data/qdrant")
+    p.add_argument("--top-k", type=int, default=6, help="Chunks passed to the model.")
+    p.add_argument("--offline", action="store_true")
+    p.set_defaults(func=cmd_calibrate)
 
     p = sub.add_parser("compare", help="Compare saved runs.")
     p.add_argument("results", nargs="+")
