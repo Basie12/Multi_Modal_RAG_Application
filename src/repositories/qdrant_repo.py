@@ -38,22 +38,27 @@ class TenantFilterMissing(RuntimeError):
     """Raised when a search would run without tenant scoping."""
 
 
-def point_id(tenant_id: str, version_id: str, page_no: int, chunk_no: int) -> str:
-    """Deterministic point ID, unique per tenant.
+def point_id(
+    tenant_id: str, workspace_id: str, version_id: str, page_no: int, chunk_no: int
+) -> str:
+    """Deterministic point ID, unique per tenant and workspace.
 
-    Re-indexing the same chunk for the same tenant upserts in place rather
+    Re-indexing the same chunk in the same scope upserts in place rather
     than creating a duplicate, which makes ingestion safely retryable.
 
-    The tenant must be part of the ID. `version_id` is derived from the file
-    name (and content hash), so two tenants ingesting the same contract get
-    the same version_id; without the tenant, the second upsert would replace
-    the first tenant's points and re-stamp them with the second tenant's id,
-    silently emptying the first tenant's index.
+    Tenant and workspace must be part of the ID. `version_id` is derived from
+    the file name (and content hash), so the same contract ingested by two
+    tenants, or into two workspaces of one tenant, gets the same version_id;
+    without them, the second upsert would replace the first scope's points
+    and re-stamp them as its own, silently emptying the first one's index.
     """
-    if not tenant_id:
-        raise ValueError("point_id requires a tenant_id")
+    if not tenant_id or not workspace_id:
+        raise ValueError("point_id requires a tenant_id and a workspace_id")
     return str(
-        uuid.uuid5(POINT_NAMESPACE, f"{tenant_id}|{version_id}|{page_no}|{chunk_no}")
+        uuid.uuid5(
+            POINT_NAMESPACE,
+            f"{tenant_id}|{workspace_id}|{version_id}|{page_no}|{chunk_no}",
+        )
     )
 
 
@@ -139,6 +144,7 @@ class QdrantRepository:
             ("version_id", models.PayloadSchemaType.KEYWORD),
             ("acl_principals", models.PayloadSchemaType.KEYWORD),
             ("content_type", models.PayloadSchemaType.KEYWORD),
+            ("content_sha256", models.PayloadSchemaType.KEYWORD),
             ("is_current", models.PayloadSchemaType.BOOL),
             ("effective_from", models.PayloadSchemaType.INTEGER),
             ("page_no", models.PayloadSchemaType.INTEGER),
@@ -185,7 +191,10 @@ class QdrantRepository:
 
             points.append(
                 models.PointStruct(
-                    id=point_id(ctx.tenant_id, ctx.version_id, chunk.page_number, chunk.chunk_no),
+                    id=point_id(
+                        ctx.tenant_id, ctx.workspace_id, ctx.version_id,
+                        chunk.page_number, chunk.chunk_no,
+                    ),
                     vector=vector,
                     payload={
                         **tenancy,
@@ -351,6 +360,30 @@ class QdrantRepository:
             for p in response.points
         ]
 
+    def find_document_by_content(
+        self, ctx: UserContext, content_sha256: str
+    ) -> Optional[str]:
+        """document_id of a current document in the caller's scope whose
+        source file has this SHA-256, or None.
+
+        This is the ingestion dedupe check: identical bytes are indexed once
+        per tenant, whatever file name they arrive under.
+        """
+        query_filter = self._require_tenant_filter(self._build_filter(ctx))
+        query_filter.must.append(
+            models.FieldCondition(
+                key="content_sha256", match=models.MatchValue(value=content_sha256)
+            )
+        )
+        points, _ = self._client.scroll(
+            collection_name=self.collection,
+            scroll_filter=query_filter,
+            limit=1,
+            with_payload=["document_id"],
+            with_vectors=False,
+        )
+        return points[0].payload.get("document_id") if points else None
+
     def count(self, ctx: Optional[UserContext] = None) -> int:
         """Point count, tenant-scoped when a context is supplied."""
         query_filter = (
@@ -397,6 +430,55 @@ class QdrantRepository:
             tenant_id=tenant_id,
             version_id=version_id,
             is_current=is_current,
+        )
+
+    def delete_stale_versions(
+        self,
+        tenant_id: str,
+        workspace_id: str,
+        document_id: str,
+        keep_content_sha256: str,
+    ) -> None:
+        """Delete a document's chunks that came from any other source file.
+
+        Called after a changed file has been indexed under the same
+        document_id, so the old text stops being searchable. Scoped to the
+        tenant and workspace: the same file name elsewhere is untouched. Chunks written
+        before content hashes were stored have none, and are removed too.
+        Runs after the new chunks are written, so the document is never
+        absent from search.
+        """
+        if not tenant_id:
+            raise TenantFilterMissing("delete_stale_versions requires a tenant_id")
+        self._client.delete(
+            collection_name=self.collection,
+            points_selector=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="tenant_id", match=models.MatchValue(value=tenant_id)
+                    ),
+                    models.FieldCondition(
+                        key="workspace_id", match=models.MatchValue(value=workspace_id)
+                    ),
+                    models.FieldCondition(
+                        key="document_id", match=models.MatchValue(value=document_id)
+                    ),
+                ],
+                must_not=[
+                    models.FieldCondition(
+                        key="content_sha256",
+                        match=models.MatchValue(value=keep_content_sha256),
+                    )
+                ],
+            ),
+            wait=True,
+        )
+        logger.info(
+            "stale_versions_deleted",
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            document_id=document_id,
+            kept_content_sha256=keep_content_sha256[:16],
         )
 
     def delete_document(self, tenant_id: str, document_id: str) -> None:
