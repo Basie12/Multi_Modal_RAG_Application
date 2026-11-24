@@ -73,3 +73,30 @@ def test_plain_sentences_unchanged():
     assert report.total_sentences == 2 and len(report.uncited_sentences) == 1
     assert report.hallucinated_markers == []
     assert _report("See [3].").hallucinated_markers == [3]
+
+
+# Real answers from the label generation eval that the checker misread.
+
+@pytest.mark.parametrize("answer", [
+    # A refusal that cites sources while saying what they do cover (none_05)
+    "Based on the provided sources, there is no information addressing whether XARELTO is approved "
+    "for heparin-induced thrombocytopenia (HIT). The sources cover postmarketing adverse reactions [1], "
+    "pediatric VTE treatment studies [2], but none of them address HIT as an indication.\n\n"
+    "I cannot answer this question from the available sources.",
+    # "The sources only address ..." (none_02)
+    "The provided sources do not contain any information about KEYTRUDA dosing for rheumatoid arthritis. "
+    "The sources only address dosing for oncology indications (e.g., melanoma, NSCLC).",
+    # A gap stated without a not-covered verb (none_06)
+    "The provided sources do not contain any information about a study called KEYNOTE-999. "
+    "No hazard ratio or any other data from that trial appears in the numbered sources provided.",
+])
+def test_real_refusals_are_refusals(answer):
+    assert _report(answer).is_refusal
+
+
+def test_headings_are_not_claims_and_a_list_cited_just_after_is_covered():
+    report = _report("## ARISTOTLE Major Bleeding\n\nBased on the ARISTOTLE data:\n\n"
+                     "- ELIQUIS: 327 events (2.13 per 100 patient-years)\n"
+                     "- Warfarin: 462 events (3.09 per 100 patient-years)\n\n"
+                     "This difference was statistically significant (p <0.0001) [1].")
+    assert report.uncited_sentences == [] and not report.is_refusal

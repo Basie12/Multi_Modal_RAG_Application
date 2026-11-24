@@ -30,6 +30,8 @@ SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
 
 # Markdown list items ("- x", "* x", "• x", "1. x", "2) x") and emphasis.
 LIST_ITEM = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+")
+HEADING = re.compile(r"^\s*#{1,6}\s")
+REFERS_BACK = re.compile(r"^\s*(?:this|these|both|all|each|the above)\b", re.I)
 EMPHASIS = re.compile(r"\*\*|__|`")
 
 # "The label does not mention X", "the sources cover X but do not address Y":
@@ -44,6 +46,16 @@ NOT_COVERED = re.compile(
     r"|\bno (?:information|data|mention|guidance)\b",
     re.I,
 )
+# A sentence about what the evidence covers ("The sources only address
+# dosing for oncology indications [1-3]") describes the retrieval, not the
+# drug; it is neither a claim nor support for one.
+ABOUT_THE_SOURCES = re.compile(
+    r"^(?:but |however,? )?(?:the |these |all )?(?:provided |available |retrieved |numbered )?"
+    r"(?:sources?|labels?|documents?|excerpts?|context)\b[^.]*?\b(?:only |mainly |primarily )?"
+    r"(?:cover|address|discuss|describe|focus|relate|deal|include|contain)(?:e?s)?\b",
+    re.I,
+)
+NEGATION = re.compile(r"\b(?:no|not|none|neither|nor)\b|n't\b", re.I)
 EVIDENCE_NOUN = re.compile(
     r"\b(?:labels?|sources?|documents?|excerpts?|context|prescribing information|"
     r"provided (?:information|text|material))\b",
@@ -94,8 +106,9 @@ class CitationReport(BaseModel):
 
     @property
     def is_refusal(self) -> bool:
-        """The model declined: no markers and no factual claim."""
-        return not self.cited_markers and self.total_sentences == 0
+        """The model declined: the answer makes no factual claim (it may
+        still cite sources while saying what they do cover)."""
+        return self.total_sentences == 0
 
     @property
     def is_grounded(self) -> bool:
@@ -167,7 +180,8 @@ def _is_factual(sentence: str) -> bool:
     )
     if any(marker in lowered for marker in refusal_markers):
         return False
-    return not (NOT_COVERED.search(stripped) and EVIDENCE_NOUN.search(stripped))
+    # "No hazard ratio ... appears in the sources": a gap in the evidence.
+    return not (EVIDENCE_NOUN.search(stripped) and (NOT_COVERED.search(stripped) or NEGATION.search(stripped)))
 
 
 def _claims(answer: str) -> list[tuple[str, bool]]:
@@ -180,7 +194,8 @@ def _claims(answer: str) -> list[tuple[str, bool]]:
     this a numbered list ("1. Melanoma ...") was split at each number and
     every item but one counted as uncited.
     """
-    lines = [ln for ln in EMPHASIS.sub("", answer).splitlines()]
+    # Markdown headings ("## Dosing") are layout, not claims.
+    lines = [ln for ln in EMPHASIS.sub("", answer).splitlines() if not HEADING.match(ln)]
     blocks: list[tuple[str, list[str]]] = []        # ("list" | "text", lines)
     for line in lines:
         if not line.strip():
@@ -210,10 +225,12 @@ def _claims(answer: str) -> list[tuple[str, bool]]:
     for i, (kind, block) in enumerate(blocks):
         if kind == "list":
             following = next((b for b in blocks[i + 1:] if b[0] != "break"), None)
-            trailing = (
-                following is not None and following[0] == "text"
-                and CITATION_MARKER.search(" ".join(following[1]))
-                and not _is_factual(CITATION_MARKER.sub("", " ".join(following[1])))
+            # Cited right after the list: a marker-only line, or a next
+            # sentence that refers back to it ("This difference ... [1].").
+            first = (SENTENCE_SPLIT.split(" ".join(following[1]))[0]
+                     if following is not None and following[0] == "text" else "")
+            trailing = bool(CITATION_MARKER.search(first)) and (
+                not _is_factual(CITATION_MARKER.sub("", first)) or REFERS_BACK.match(first) is not None
             )
             covered = bool(CITATION_MARKER.search("\n".join(block)) or trailing)
             claims += [(LIST_ITEM.sub("", line).strip(), covered) for line in block]
@@ -236,6 +253,8 @@ def verify(answer: str, citations: list[Citation]) -> CitationReport:
     # discarded.
     factual, uncited = [], []
     for claim, covered in _claims(answer.strip()):
+        if ABOUT_THE_SOURCES.match(CITATION_MARKER.sub("", claim).strip()):
+            continue
         if covered or CITATION_MARKER.search(claim):
             factual.append(claim)
         elif _is_factual(claim):
