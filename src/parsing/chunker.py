@@ -20,7 +20,15 @@ from typing import Iterable, Optional
 
 from config.settings import settings
 from src.core.models import Chunk, ContentType, ImageRecord, PageRecord, TableRecord
-from src.parsing.outline import BOXED_WARNING, FRONT_MATTER, NAMED_SECTIONS, SectionOutline
+from src.parsing.outline import (
+    BOXED_WARNING,
+    CONTENTS,
+    FRONT_MATTER,
+    HIGHLIGHTS,
+    NAMED_SECTIONS,
+    SectionOutline,
+    highlights_heading,
+)
 
 NAMED_PARTS = {FRONT_MATTER, BOXED_WARNING, *NAMED_SECTIONS.values()}
 FIGURE_OCR_CHARS = 600
@@ -62,6 +70,25 @@ def detect_section_ref(text: str) -> Optional[str]:
     if not match:
         return None
     return next(g for g in match.groups() if g is not None)
+
+
+LEADING_REF = re.compile(r"^\s*(\(\d{1,2}(?:\.\d{1,2})?(?:\s*,\s*\d{1,2}(?:\.\d{1,2})?)*\))\s*")
+
+
+def _attach_leading_refs(lines: list[str]) -> list[str]:
+    """Move a cross-reference that opens a line ("(2.2) Ovarian cancer: ...")
+    to the end of the line above: in the Highlights a reference closes the
+    statement before it, and a chunk boundary must not separate the two."""
+    out: list[str] = []
+    for line in lines:
+        match = LEADING_REF.match(line)
+        if match and out and out[-1].strip():
+            out[-1] = f"{out[-1].rstrip()} {match.group(1)}"
+            line = line[match.end():]
+            if not line.strip():
+                continue
+        out.append(line)
+    return out
 
 
 class Chunker:
@@ -180,7 +207,8 @@ class Chunker:
         return tail
 
     def _split_long_paragraph(self, paragraph: str) -> list[str]:
-        sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+        # Not before "(2.2)": a label's cross-reference belongs to the sentence it ends.
+        sentences = re.split(r"(?<=[.!?])\s+(?!\(\d)", paragraph)
         chunks: list[str] = []
         current: list[str] = []
         total = 0
@@ -245,14 +273,17 @@ class Chunker:
         inherits the section in force, across chunk and page boundaries, so a
         clause continued on the next page still cites its section. When the
         document lists its own contents (FDA labels), only listed headings
-        count, and the front matter (Highlights and the contents list, which
-        repeat every heading) is labelled as such and not split on headings.
+        count. The contents list itself is not chunked (it is a list of
+        headings, already used as the outline), and the Highlights are
+        chunked by their own headings under the section "Highlights", each
+        chunk recording the sections it summarises ("see_sections").
         """
         pages = list(pages)
         self.outline = SectionOutline.from_pages(pages)
 
         chunks: list[Chunk] = []
         current_section: Optional[str] = None
+        highlights_part: Optional[str] = None     # Highlights heading in force, across pages
         for page in pages:
             text = page.effective_text  # selectable OR ocr, never both
             if not text.strip():
@@ -261,29 +292,62 @@ class Chunker:
             content_type = (
                 ContentType.PAGE_OCR if page.text_source == "ocr" else ContentType.TEXT
             )
+            meta = {"ocr_applied": page.ocr_applied, "text_source": page.text_source}
             parts = (
                 self.outline.split_page(page.page_number, text)
                 if self.outline is not None
-                else [(text, False)]
+                else [(text, "body")]
             )
-            for part, front in parts:
-                for piece in self._split_text(part, split_on_headings=not front):
-                    if front:
-                        section = FRONT_MATTER
-                    else:
-                        section = self._heading(piece) or current_section
-                        current_section = section
-                    chunks.append(
-                        self._make_chunk(
-                            piece,
-                            page.page_number,
-                            content_type,
-                            {"ocr_applied": page.ocr_applied, "text_source": page.text_source},
-                            section_ref=section,
+            for part, kind in parts:
+                if kind == CONTENTS:
+                    continue        # a list of headings: the outline, not evidence
+                if kind == HIGHLIGHTS:
+                    for heading, piece in self._highlights_pieces(part, highlights_part):
+                        highlights_part = heading
+                        chunks.append(
+                            self._make_chunk(
+                                piece,
+                                page.page_number,
+                                content_type,
+                                {**meta, "highlights_part": heading,
+                                 "see_sections": self.outline.cross_refs(piece)},
+                                section_ref=FRONT_MATTER,
+                            )
                         )
+                    continue
+                for piece in self._split_text(part):
+                    section = self._heading(piece) or current_section
+                    current_section = section
+                    chunks.append(
+                        self._make_chunk(piece, page.page_number, content_type, meta, section_ref=section)
                     )
         self._page_chunks = chunks
         return chunks
+
+    def _highlights_pieces(
+        self, text: str, heading: Optional[str]
+    ) -> list[tuple[Optional[str], str]]:
+        """Highlights text as (heading, chunk text), split at its own headings.
+
+        Each part ("DOSAGE AND ADMINISTRATION", "WARNINGS AND PRECAUTIONS")
+        is chunked on its own; a chunk that does not open with its heading
+        (the part ran over the size budget or onto the next page) is given
+        "<HEADING> (continued)" so it still says what it summarises.
+        """
+        parts: list[tuple[Optional[str], list[str]]] = [(heading, [])]
+        for line in _attach_leading_refs(text.splitlines()):
+            opened = highlights_heading(line)
+            if opened:
+                parts.append((opened, []))
+            parts[-1][1].append(line)
+
+        pieces: list[tuple[Optional[str], str]] = []
+        for name, lines in parts:
+            for piece in self._split_text("\n".join(lines), split_on_headings=False):
+                if name and highlights_heading(piece.split("\n", 1)[0]) != name:
+                    piece = f"{name} (continued)\n{piece}"
+                pieces.append((name, piece))
+        return pieces
 
     def _section_at(self, page_number: int, caption: Optional[str] = None) -> Optional[str]:
         """Section of the text chunk printing `caption`, else the section in
