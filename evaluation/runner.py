@@ -236,6 +236,7 @@ def run_eval(
     top_k: int = 6,
     strict: bool = False,
     skip_generation: bool = False,
+    golden_path: Path = GOLDEN_SET,
 ) -> tuple[EvalSummary, list[ItemResult]]:
     """Evaluate every item under one configuration."""
     from src.core.context import system_context
@@ -289,7 +290,7 @@ def run_eval(
         if i % 10 == 0:
             logger.info("eval_progress", done=i, total=len(items))
 
-    return summarize(results, config_id, golden_set_version()), results
+    return summarize(results, config_id, golden_set_version(golden_path)), results
 
 
 def save_results(
@@ -352,7 +353,7 @@ def cmd_bootstrap(args) -> None:
 
 
 def cmd_run(args) -> None:
-    items = load_golden_set()
+    items = load_golden_set(Path(args.golden))
     retrieval, generation = build_services(
         collection=args.collection,
         qdrant_path=args.qdrant_path,
@@ -368,6 +369,7 @@ def cmd_run(args) -> None:
         generation=None if args.retrieval_only else generation,
         top_k=args.top_k,
         strict=args.strict,
+        golden_path=Path(args.golden),
     )
     elapsed = time.perf_counter() - started
 
@@ -420,12 +422,12 @@ def cmd_calibrate(args) -> None:
         sys.exit("No reranker loaded (install sentence-transformers): abstention "
                  "only runs on reranked results, so there is nothing to calibrate.")
 
-    items = load_golden_set()
+    items = load_golden_set(Path(args.golden))
     started = time.perf_counter()
     rows = score_rows(retrieval, items, system_context(), top_k=args.top_k)
     result = report(rows, current=settings.abstain_threshold)
     result.update(reranker=settings.reranker_model, embedding_model=settings.embedding_model,
-                  golden_set_version=golden_set_version(), top_k=args.top_k)
+                  golden_set_version=golden_set_version(Path(args.golden)), top_k=args.top_k)
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -465,6 +467,8 @@ def main() -> None:
     p.add_argument("--retrieval-only", action="store_true", help="Skip the LLM call.")
     p.add_argument("--strict", action="store_true", help="Match on chunk IDs.")
     p.add_argument("--offline", action="store_true")
+    p.add_argument("--golden", default=str(GOLDEN_SET),
+                   help="Golden set file, e.g. evaluation/golden_set_labels.jsonl")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("calibrate", help="Suggest ABSTAIN_THRESHOLD from rerank scores.")
@@ -472,6 +476,7 @@ def main() -> None:
     p.add_argument("--qdrant-path", help="Local Qdrant path, e.g. ./data/qdrant")
     p.add_argument("--top-k", type=int, default=6, help="Chunks passed to the model.")
     p.add_argument("--offline", action="store_true")
+    p.add_argument("--golden", default=str(GOLDEN_SET), help="Golden set file.")
     p.set_defaults(func=cmd_calibrate)
 
     p = sub.add_parser("compare", help="Compare saved runs.")
