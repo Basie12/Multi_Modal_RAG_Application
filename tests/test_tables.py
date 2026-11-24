@@ -154,3 +154,18 @@ def test_row_groups_cite_the_page_of_their_rows_and_fit_the_token_budget():
         assert c.token_estimate <= 200 + 40            # budget plus the contextual prefix
     covered = [n for c in groups for n in range(c.metadata["row_start"], c.metadata["row_end"] + 1)]
     assert covered == list(range(1, 25))
+
+
+def test_wrapped_caption_keeps_its_last_line():
+    # Eliquis Table 3: the trial name wraps onto a separate, centred text block.
+    import pymupdf as fitz
+    from src.parsing.tables import _caption_text, _page_lines
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((60, 380), "Table 3: Bleeding Events in Patients with Nonvalvular Atrial Fibrillation in")
+    page.insert_text((265, 394), "AVERROES")
+    page.insert_text((60, 470), "Text after the table.")
+    lines = _page_lines(page)
+    start = next(r for r, t in lines if t.startswith("Table 3"))
+    assert _caption_text(lines, start, until=400).endswith("Fibrillation in AVERROES")
