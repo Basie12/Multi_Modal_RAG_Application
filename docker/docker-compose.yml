@@ -116,6 +116,16 @@ services:
       redis: {condition: service_healthy}
       minio-init: {condition: service_completed_successfully}
 
+  ui:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.ui
+    restart: unless-stopped
+    ports: ["8501:8501"]
+    environment:
+      API_URL: http://api:8000
+    depends_on: [api]
+
 volumes:
   qdrant_data:
   postgres_data:

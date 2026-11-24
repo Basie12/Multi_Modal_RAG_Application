@@ -413,9 +413,13 @@ class GenerationService:
         top_k: Optional[int] = None,
         include_images: bool = True,
         max_tokens: int = 1500,
+        document_ids: Optional[list[str]] = None,
     ) -> Answer:
-        """Retrieve, assemble context, generate, and verify grounding."""
-        retrieval = self.retrieval.search(question, ctx, top_k=top_k)
+        """Retrieve, assemble context, generate, and verify grounding.
+
+        `document_ids` restricts retrieval to those labels (inside the
+        caller's tenant filter, never instead of it)."""
+        retrieval = self.retrieval.search(question, ctx, top_k=top_k, document_ids=document_ids)
 
         # Abstention from retrieval is the answer, not a suggestion.
         if retrieval.abstained:

@@ -12,6 +12,7 @@ import json
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
@@ -66,9 +67,13 @@ async def ask(
     """An abstention is a successful response, not an error — declining to
     answer is correct when evidence is weak, and a 4xx would tell the
     client something went wrong."""
-    answer = generation.answer(
-        request.question, ctx,
+    # Retrieval, reranking and the LLM call block for seconds. Run them in the
+    # thread pool so one question does not freeze the event loop (and with it
+    # /ready, which the load balancer polls) for every other request.
+    answer = await run_in_threadpool(
+        generation.answer, request.question, ctx,
         top_k=request.top_k, include_images=request.include_images,
+        document_ids=request.document_ids,
     )
     report = answer.citation_report
     return ChatResponse(
@@ -106,9 +111,10 @@ async def ask_streaming(
     async def events():
         try:
             yield {"event": "stage", "data": json.dumps({"stage": "retrieving"})}
-            answer = generation.answer(
-                request.question, ctx,
+            answer = await run_in_threadpool(
+                generation.answer, request.question, ctx,
                 top_k=request.top_k, include_images=request.include_images,
+                document_ids=request.document_ids,
             )
             yield {"event": "citations", "data": json.dumps([
                 {"marker": c.marker, "document_id": c.document_id,
@@ -135,7 +141,8 @@ async def search(
 ) -> dict[str, Any]:
     """Evidence without an answer. For debugging retrieval, and for eval
     runs that should not pay for generation."""
-    result = retrieval.search(
+    result = await run_in_threadpool(
+        retrieval.search,
         request.question, ctx,
         top_k=request.top_k, document_ids=request.document_ids,
     )

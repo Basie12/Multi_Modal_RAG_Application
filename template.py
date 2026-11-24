@@ -246,11 +246,11 @@ FILES: dict[str, str] = {
     "prompt_library/versions/.gitkeep": "",
 
     # ---------- apps ----------
-    "apps/streamlit_admin/app.py": (
+    "apps/ui/app.py": (
         '"""Streamlit admin/demo UI. HTTP client only -- it calls the API and\n'
         'never imports src.parsing, src.retrieval, or src.generation."""\n'
     ),
-    "apps/streamlit_admin/requirements.txt": "streamlit\nrequests\n",
+    "apps/ui/requirements.txt": "streamlit\nrequests\n",
 
     # ---------- infra ----------
     "docker/Dockerfile.api": "# FastAPI service image\n",
