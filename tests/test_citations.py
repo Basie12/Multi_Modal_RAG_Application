@@ -100,3 +100,31 @@ def test_headings_are_not_claims_and_a_list_cited_just_after_is_covered():
                      "- Warfarin: 462 events (3.09 per 100 patient-years)\n\n"
                      "This difference was statistically significant (p <0.0001) [1].")
     assert report.uncited_sentences == [] and not report.is_refusal
+
+
+@pytest.mark.parametrize("answer", [
+    # A markdown table cited on the line below (eliquis_12)
+    "Based on Table 2 from the ARISTOTLE study data:\n\n"
+    "| | ELIQUIS (N=9088) | Warfarin (N=9052) | Hazard Ratio (95% CI) |\n|---|---|---|---|\n"
+    "| Major Bleeding | 327 events (2.13 per 100 patient-years) | 462 events (3.09) | 0.69 (0.60, 0.80) |\n\n[1]",
+    # Numbered steps spaced by blank lines, and a heading that cites the list under it (xarelto_06)
+    "Based on the prescribing information, the following steps apply [1]:\n\n"
+    "1. Confirm gastric placement of the tube before giving the dose.\n\n"
+    "2. Crush the XARELTO tablet and suspend it in 50 mL of water.\n\n"
+    "### Additional Notes [1]:\n- Crushed XARELTO tablets are stable in water for up to 4 hours.",
+])
+def test_cited_markdown_blocks_are_covered(answer):
+    report = _report(answer)
+    assert report.uncited_sentences == [] and not report.is_refusal
+
+
+@pytest.mark.parametrize("answer", [
+    # Lists the trials the sources do cover (none_06)
+    "The provided sources do not contain any information about KEYNOTE-999. The trials referenced "
+    "in the sources are KEYNOTE-966 [1] and KEYNOTE-590 [2]. I cannot answer this question.",
+    # Points elsewhere (keytruda_12)
+    "The provided sources do not contain information about KEYTRUDA's contraindications. You would "
+    "need to consult the Contraindications section of the full KEYTRUDA prescribing information.",
+])
+def test_refusals_that_describe_the_sources_are_refusals(answer):
+    assert _report(answer).is_refusal
