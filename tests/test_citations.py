@@ -1,0 +1,75 @@
+"""Citation coverage: lists cited once, and refusals that claim nothing."""
+
+import pytest
+
+from src.generation.citations import Citation, verify
+
+SOURCES = [Citation(marker=i, chunk_id=f"c{i}", document_id="label", page_no=i, content_type="text")
+           for i in (1, 2)]
+
+
+def _report(answer):
+    return verify(answer, SOURCES)
+
+
+@pytest.mark.parametrize("answer", [
+    # Numbered list with one citation at the end: used to split at "1." / "2."
+    "The recommended KEYTRUDA doses are:\n\n"
+    "1. Melanoma: 200 mg every 3 weeks or 400 mg every 6 weeks.\n"
+    "2. Pediatric melanoma: 2 mg/kg (up to 200 mg) every 3 weeks.\n"
+    "3. NSCLC: 200 mg every 3 weeks or 400 mg every 6 weeks [1].",
+    # Bulleted list cited on its lead-in line
+    "According to the label [1], the treatment durations are:\n"
+    "- **Hip replacement:** 35 days of ELIQUIS 2.5 mg twice daily\n"
+    "- **Knee replacement:** 12 days of ELIQUIS 2.5 mg twice daily",
+    # Citation on its own line after the list
+    "ELIQUIS should be stopped before surgery:\n"
+    "* At least 48 hours before procedures with moderate or high bleeding risk.\n"
+    "* At least 24 hours before procedures with low bleeding risk.\n\n"
+    "[1]",
+])
+def test_a_cited_list_is_fully_covered(answer):
+    report = _report(answer)
+    assert report.uncited_sentences == []
+    assert report.coverage == 1.0 and report.is_grounded
+
+
+def test_an_uncited_list_is_still_flagged():
+    report = _report("Dosing:\n- Melanoma: 200 mg every 3 weeks for adults.\n"
+                     "- Pediatric patients: 2 mg/kg up to 200 mg every 3 weeks.\n\n"
+                     "KEYTRUDA is given as a 30-minute intravenous infusion [1].")
+    assert len(report.uncited_sentences) == 2 and not report.is_grounded
+
+
+def test_a_wrapped_list_item_stays_one_claim():
+    report = _report("Doses:\n- Melanoma: 200 mg every 3 weeks or\n  400 mg every 6 weeks [1]")
+    assert report.uncited_sentences == [] and report.total_sentences == 2
+
+
+@pytest.mark.parametrize("answer", [
+    "The provided label excerpts describe dosing for melanoma but do not mention rheumatoid arthritis.",
+    "The ELIQUIS prescribing information does not address a head-to-head comparison with dabigatran.",
+    "Grapefruit juice is not mentioned in the XARELTO label, so I can't say whether it is safe.",
+    "There is no information in the sources about the price of ELIQUIS.",
+])
+def test_descriptive_refusals_are_not_uncited_claims(answer):
+    report = _report(answer)
+    assert report.uncited_sentences == [] and report.is_refusal
+
+
+def test_a_claim_that_merely_contains_a_negation_still_needs_a_source():
+    report = _report("KEYTRUDA does not include a dose adjustment for renal impairment.")
+    assert len(report.uncited_sentences) == 1 and not report.is_refusal
+
+
+def test_partial_answer_with_a_gap_is_not_a_refusal():
+    report = _report("The adult melanoma dose is 200 mg every 3 weeks [1]. "
+                     "The label does not mention dosing for rheumatoid arthritis.")
+    assert not report.is_refusal and report.coverage == 1.0
+
+
+def test_plain_sentences_unchanged():
+    report = _report("The dose is 5 mg twice daily [1]. Reduce to 2.5 mg twice daily in some patients.")
+    assert report.total_sentences == 2 and len(report.uncited_sentences) == 1
+    assert report.hallucinated_markers == []
+    assert _report("See [3].").hallucinated_markers == [3]

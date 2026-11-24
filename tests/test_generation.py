@@ -69,8 +69,16 @@ def test_marker_for_a_dropped_source_is_invalid():
     assert [c.marker for c in answer.citations] == [1]
 
 
-def test_dropped_source_is_not_listed_when_nothing_is_cited():
-    answer, _ = _answer("The sources do not say.")
+def test_a_refusal_is_an_abstention_and_lists_no_sources():
+    # It used to list every source under "the sources do not say", as if they
+    # supported an answer, and was scored as an answer, not an abstention.
+    answer, _ = _answer("The provided sources do not mention this.")
+    assert answer.abstained and answer.citations == []
+
+
+def test_uncited_answer_still_lists_only_sources_the_model_received():
+    answer, _ = _answer("Fact one without a citation, which needs one.")
+    assert not answer.abstained
     assert [c.marker for c in answer.citations] == [1, 2, 3]
 
 
