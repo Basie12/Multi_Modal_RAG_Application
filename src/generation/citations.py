@@ -55,6 +55,15 @@ ABOUT_THE_SOURCES = re.compile(
     r"(?:cover|address|discuss|describe|focus|relate|deal|include|contain)(?:e?s)?\b",
     re.I,
 )
+# "The trials referenced in the sources are KEYNOTE-966 [1], ..." also
+# describes the evidence, wherever the sentence starts.
+IN_THE_SOURCES = re.compile(
+    r"\b(?:referenced|mentioned|listed|covered|discussed|included|described|cited)\s+(?:in|by)\s+"
+    r"the\s+(?:provided\s+|available\s+|numbered\s+|retrieved\s+)?(?:sources?|labels?|excerpts?|documents?)\b",
+    re.I,
+)
+TABLE_ROW = re.compile(r"^\s*\|")
+TABLE_RULE = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
 NEGATION = re.compile(r"\b(?:no|not|none|neither|nor)\b|n't\b", re.I)
 EVIDENCE_NOUN = re.compile(
     r"\b(?:labels?|sources?|documents?|excerpts?|context|prescribing information|"
@@ -166,6 +175,9 @@ def _is_factual(sentence: str) -> bool:
         "the sources do not", "the sources don't",
         "the provided sources", "no information", "based on the",
         "in summary", "to summarize", "note that", "however,",
+        # pointers elsewhere, not claims: "You would need to consult Section 4 ..."
+        "you would need to", "you may need to", "you will need to", "please consult",
+        "please refer", "consult the", "refer to the",
     )
     if lowered.startswith(non_factual_openers):
         return False
@@ -185,35 +197,53 @@ def _is_factual(sentence: str) -> bool:
 
 
 def _claims(answer: str) -> list[tuple[str, bool]]:
-    """The answer as (claim, covered_by_its_list) pairs.
+    """The answer as (claim, covered_by_its_block) pairs.
 
-    Paragraphs are split into sentences. A markdown list, with the line
-    introducing it ("The recommended doses are:"), is one block: models
-    cite a list once, on the lead-in, on the last item or on a marker-only
-    line right after it, and that citation covers every item. Without
-    this a numbered list ("1. Melanoma ...") was split at each number and
-    every item but one counted as uncited.
+    Paragraphs are split into sentences. A markdown list or table, with the
+    line introducing it ("The recommended doses are:"), is one block: models
+    cite a list once, on the lead-in, on any item or on a marker-only line
+    right after it, and that citation covers every item. Without this a
+    numbered list ("1. Melanoma ...") was split at each number and every
+    item but one counted as uncited. Items separated by blank lines stay one
+    list, and a heading that carries a citation ("### Subgroups [1]:") is a
+    lead-in; other headings are layout, not claims.
     """
-    # Markdown headings ("## Dosing") are layout, not claims.
-    lines = [ln for ln in EMPHASIS.sub("", answer).splitlines() if not HEADING.match(ln)]
-    blocks: list[tuple[str, list[str]]] = []        # ("list" | "text", lines)
+    lines = []
+    for line in EMPHASIS.sub("", answer).splitlines():
+        if HEADING.match(line):
+            if not CITATION_MARKER.search(line):
+                continue
+            line = HEADING.sub("", line)
+        if TABLE_RULE.match(line) and "|" in line:
+            continue                                   # |---|---|
+        lines.append(line)
+
+    def is_item(line: str) -> bool:
+        return bool(LIST_ITEM.match(line) or TABLE_ROW.match(line))
+
+    blocks: list[tuple[str, list[str]]] = []        # ("list" | "text" | "break", lines)
     for line in lines:
         if not line.strip():
             blocks.append(("break", []))
             continue
-        if LIST_ITEM.match(line):
+        if is_item(line):
+            # Back up over blank lines: to the same list (items spaced out),
+            # or to the lead-in ("The doses are:") that introduces it.
+            breaks = 0
+            while blocks and blocks[-1][0] == "break":
+                blocks.pop()
+                breaks += 1
             if blocks and blocks[-1][0] == "list":
                 blocks[-1][1].append(line)
-            else:
-                # The lead-in ("The doses are:") may sit above a blank line.
-                lead = []
-                while blocks and blocks[-1][0] == "break":
+                continue
+            lead = []
+            if blocks and blocks[-1][0] == "text" and blocks[-1][1][-1].rstrip().endswith(":"):
+                lead = [blocks[-1][1].pop()]
+                if not blocks[-1][1]:
                     blocks.pop()
-                if blocks and blocks[-1][0] == "text" and blocks[-1][1][-1].rstrip().endswith(":"):
-                    lead = [blocks[-1][1].pop()]
-                    if not blocks[-1][1]:
-                        blocks.pop()
-                blocks.append(("list", lead + [line]))
+            elif breaks:
+                blocks.append(("break", []))
+            blocks.append(("list", lead + [line]))
         elif blocks and blocks[-1][0] == "list" and line.startswith((" ", "\t")):
             blocks[-1][1][-1] += " " + line.strip()  # wrapped list item
         elif blocks and blocks[-1][0] == "text":
@@ -233,7 +263,12 @@ def _claims(answer: str) -> list[tuple[str, bool]]:
                 not _is_factual(CITATION_MARKER.sub("", first)) or REFERS_BACK.match(first) is not None
             )
             covered = bool(CITATION_MARKER.search("\n".join(block)) or trailing)
-            claims += [(LIST_ITEM.sub("", line).strip(), covered) for line in block]
+            for line in block:
+                text = LIST_ITEM.sub("", line).strip()
+                if TABLE_ROW.match(line):
+                    text = " ".join(c.strip() for c in line.strip().strip("|").split("|") if c.strip())
+                if text:
+                    claims.append((text, covered))
         elif kind == "text":
             paragraph = " ".join(ln.strip() for ln in block)
             claims += [(s, False) for s in SENTENCE_SPLIT.split(paragraph) if s.strip()]
@@ -253,7 +288,8 @@ def verify(answer: str, citations: list[Citation]) -> CitationReport:
     # discarded.
     factual, uncited = [], []
     for claim, covered in _claims(answer.strip()):
-        if ABOUT_THE_SOURCES.match(CITATION_MARKER.sub("", claim).strip()):
+        bare = CITATION_MARKER.sub("", claim).strip()
+        if ABOUT_THE_SOURCES.match(bare) or IN_THE_SOURCES.search(bare):
             continue
         if covered or CITATION_MARKER.search(claim):
             factual.append(claim)
