@@ -57,6 +57,12 @@ class GoldenItem(BaseModel):
     invents them — and inventing is the failure that matters here.
     """
     notes: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    """Exact quotes from the source that support the answer. Each must be
+    printed on one of the expected pages (checked by evaluation.golden_check),
+    so the relevance labels are verified, not guessed."""
+    expected_numbers: list[str] = Field(default_factory=list)
+    """Numbers an answer must state exactly ("2.5 mg", "0.69", "35 days")."""
 
 
 # ------------------------------------------------------------
