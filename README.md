@@ -55,8 +55,8 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 | Generation | **Working** | Bedrock Converse / Anthropic / OpenAI; figures sent as images; citation and refusal checks |
 | Evaluation | **Working** | 53-question verified golden set; retrieval, abstention, citation coverage, numeric exactness |
 | API, worker, storage | **Working** | FastAPI, Celery, content-addressed S3 / MinIO, Docker Compose |
-| Tests + CI | **Working** | 217 pytest tests and a ruff error check on every PR (GitHub Actions) |
-| Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified |
+| Tests + CI | **Working** | 234 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Authentication | **Working** | Amazon Cognito JWTs verified (signature, issuer, expiry, app client); tenant from a token claim; fails closed when unconfigured |
 | Containers | **Working** | API image (4.3 GB) carries CPU torch and the reranker; models are baked in and load offline in ~4 s |
 | Eval regression gate | Not built | CI runs tests, not the eval — see [Roadmap](#roadmap) |
 
@@ -382,9 +382,15 @@ retrieval to those labels):
  "top_k": 6, "include_images": true, "document_ids": ["eliquis"]}
 ```
 
-**Auth.** With `ENVIRONMENT=local`, requests without an `Authorization` header run
-as the default tenant. In any other environment a `Bearer` token is required, but
-it is **not yet verified** — do not expose a non-local deployment.
+**Auth.** Requests carry an Amazon Cognito ID or access token:
+`Authorization: Bearer <jwt>`. The API checks the RS256 signature against the
+user pool's published keys, the issuer, the expiry and that the token was
+issued for `COGNITO_APP_CLIENT_ID`, then acts as the tenant in the
+`custom:tenant_id` claim, with workspaces from `custom:workspaces` and roles from
+the user's Cognito groups. A token without a tenant is refused (403) unless
+`AUTH_DEFAULT_TENANT` is set. Outside `ENVIRONMENT=local`, an API without a
+configured user pool refuses every request. With `ENVIRONMENT=local`, requests
+without a token run as the default tenant.
 
 ### `ask.sh`
 
@@ -518,6 +524,8 @@ validated at import). `python config/settings.py` prints what resolved.
 | `RERANK_TOP_N` | `50` | Candidates the cross-encoder reorders; the main latency knob |
 | `CONTEXT_TOP_K` | `6` | Sources passed to the model |
 | `FIGURE_SLOT_WINDOW` | `10` | A figure ranked within this many replaces the last source when no figure made the cut. `0` disables |
+| `COGNITO_USER_POOL_ID` / `COGNITO_APP_CLIENT_ID` / `COGNITO_REGION` | — / — / `AWS_REGION` | The user pool and app client tokens must come from. Required outside `local` |
+| `AUTH_TENANT_CLAIM` / `AUTH_WORKSPACES_CLAIM` / `AUTH_DEFAULT_TENANT` | `custom:tenant_id` / `custom:workspaces` / — | Where the tenant and workspaces come from; a default tenant for single-tenant deployments |
 | `ABSTAIN_THRESHOLD` | `0.62` | Refuse below this best rerank score. Recalibrate when the corpus or reranker changes |
 | `LLM_PROVIDER` | auto | `bedrock` / `anthropic` / `openai`; auto-detect, else offline echo stub |
 | `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-4-6` | Bedrock inference profile |
@@ -535,7 +543,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                          # 217 tests, a few seconds, no Tesseract, server or network needed
+pytest -q                                          # 234 tests, a few seconds, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82     # the same lint CI runs
 ```
 
@@ -549,6 +557,7 @@ ruff check . --isolated --select E9,F63,F7,F82     # the same lint CI runs
 | `test_citations.py`, `test_generation.py` | Cited lists and tables, refusals, only sources the model received are citable |
 | `test_golden_check.py`, `test_numeric_exactness.py` | The golden set matches the label PDFs; number matching rules |
 | `test_calibration.py` | Threshold selection rule, sweep and AUC |
+| `test_auth.py` | Cognito tokens: ID and access tokens accepted; wrong key, expired, wrong issuer, wrong app client, no tenant refused; fail closed without a user pool; local mode |
 | `test_ingestion.py`, `test_tenant_isolation.py` | Dedupe by file content; two tenants ingesting the same label stay separate; a missing tenant filter raises |
 | `test_parsing.py` | The fallback heading pattern for PDFs without a contents list |
 
@@ -718,9 +727,6 @@ be scored as an answer.
 quotes the relevant label passages with citations. Whether that is acceptable
 or should be a plain refusal is a product decision; the golden set currently
 counts it as a false answer.
-
-**Authentication is a placeholder.** Outside `ENVIRONMENT=local`, any bearer
-token is accepted unverified and mapped to the default tenant.
 
 **Figure images are local files.** `image_uri` is a path under `OUTPUT_DIR` on
 the machine that parsed the label. In one process (local runs, notebooks) the

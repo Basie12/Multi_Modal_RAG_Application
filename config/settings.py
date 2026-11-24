@@ -197,6 +197,24 @@ class Settings(BaseSettings):
     aws_region: str = "us-east-1"
 
     # ------------------------------------------------------------
+    # Authentication — Amazon Cognito (OIDC)
+    # ------------------------------------------------------------
+    cognito_user_pool_id: Optional[str] = None
+    """e.g. us-east-1_AbCdEf123. Unset outside ENVIRONMENT=local = every
+    request is refused (fail closed)."""
+    cognito_app_client_id: Optional[str] = None
+    """The app client tokens must be issued for (`aud` on ID tokens,
+    `client_id` on access tokens)."""
+    cognito_region: Optional[str] = None
+    """Defaults to AWS_REGION."""
+    auth_tenant_claim: str = "custom:tenant_id"
+    auth_workspaces_claim: str = "custom:workspaces"
+    """Comma-separated workspace ids; absent = the default workspace."""
+    auth_default_tenant: Optional[str] = None
+    """Tenant for verified users whose token has no tenant claim (a
+    single-tenant deployment). Unset = such tokens are refused."""
+
+    # ------------------------------------------------------------
     # Validation
     # ------------------------------------------------------------
     @field_validator("tesseract_cmd")

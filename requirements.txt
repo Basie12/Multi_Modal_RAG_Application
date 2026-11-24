@@ -93,9 +93,8 @@ mypy>=1.10.0
 # celery[redis]>=5.4.0          # or: arq>=0.26.0 for a lighter async-native option
 # redis>=5.0.0
 
-# --- Auth & tenancy (Phase 4) ---
-# pyjwt[crypto]>=2.8.0
-# authlib>=1.3.0                # OIDC discovery + token validation
+# --- Auth & tenancy ---
+pyjwt[crypto]>=2.8.0            # Cognito JWT verification (RS256, JWKS)
 
 # --- Reranking (Phase 5) ---
 # torch>=2.3.0                  # heavy; MPS on Apple Silicon, CUDA on Linux
