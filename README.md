@@ -57,7 +57,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | API | **Working** | Upload, presigned commit, job status, chat, streamed chat, search-only, health |
 | Containers | **Working** | Compose: api, worker, redis, qdrant, minio (+ bucket init), postgres |
 | Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
-| Tests + CI | **Working** | 78 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 106 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
 | Abstention | **Calibrated** | Threshold measured on all 60 questions (0.60); catches off-topic questions only — see [Abstention](#abstention) |
 | Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
@@ -114,7 +114,7 @@ with a job id; everything expensive happens in the worker.
 | OCR gate | `src/parsing/ocr.py` | Tesseract runs when a page has < `OCR_MIN_CHARS` characters, **or** is a scan (one image covers ≥ `OCR_SCAN_COVERAGE` of it). On a scan with a text layer, the better of the two readings by `text_quality` is kept. A page always has exactly one text source. |
 | Images | `src/parsing/images.py` | Embedded images, deduplicated by content hash, tiny/thin ones filtered, full-page scans flagged `is_page_scan` and not OCR'd twice |
 | Tables | `src/parsing/tables.py` | pdfplumber; markdown + CSV per table; row 0 is promoted to column names only when it looks like labels |
-| Chunking | `src/parsing/chunker.py` | Splits on clause headings (`ARTICLE 4`, `7.3`, `12.`), packs to `CHUNK_SIZE_TOKENS` with overlap, prefixes each chunk with document title, page and section |
+| Chunking | `src/parsing/chunker.py`, `src/parsing/outline.py` | Splits on section headings — from the document's own contents list when it has one (FDA labels), otherwise a clause pattern (`ARTICLE 4`, `7.3`, `12.`) — packs to `CHUNK_SIZE_TOKENS` with overlap, and labels every chunk with the section it belongs to (carried across chunk and page breaks) in a contextual prefix: document title, page, section |
 | Embedding | `src/ingestion/embedder.py` | fastembed: dense (`bge-small-en-v1.5`, 384-dim) + sparse (BM25); cached by chunk content hash |
 | Indexing | `src/repositories/qdrant_repo.py` | Named `dense` + `sparse` vectors; payload carries tenant, workspace, document, version, ACL from the first ingest |
 
@@ -541,13 +541,14 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                                     # 78 tests, ~1 s, no Tesseract, server or network needed
+pytest -q                                                     # 106 tests, ~1 s, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82                 # the same lint CI runs
 ```
 
 | File | Covers |
 |---|---|
 | `tests/test_parsing.py` | Clause-heading detection: real headings vs wrapped lines, OCR noise, sub-item letters |
+| `tests/test_outline.py` | Headings from a label's own contents list: hazard ratios, CIs and doses are not headings; front matter labelled `Highlights`; Boxed Warning and Medication Guide named; sections carried across chunks and pages; contracts fall back to the pattern |
 | `tests/test_ocr_gate.py` | Scan detection on in-memory PDFs, `text_quality`, text layer vs OCR choice, `effective_text` |
 | `tests/test_tables.py` | Header promotion vs headerless tables |
 | `tests/test_tenant_isolation.py` | Two tenants ingesting the same contract (same `document_id` and `version_id`): both keep their chunks, dense and hybrid search return only the caller's tenant, version flips stay in their tenant, point ids differ across tenants and workspaces, a missing tenant raises. Runs on an in-memory Qdrant |
@@ -630,6 +631,20 @@ to existing points.
 1024-dim collection fails in ways that look like bad retrieval, not bad config.
 `ensure_collection` compares widths and raises with both numbers.
 
+**Section headings come from the document's own contents.** In FDA labels a
+section-shaped number at the start of a line is often data: `0.69 (0.52, 0.90)` is
+a hazard ratio, `5.1 (4.9, 6.0)` a median with its CI, `2.5 mg, yellow, round` a
+tablet. Labels list their real sections under "FULL PRESCRIBING INFORMATION:
+CONTENTS", so a line is a heading only if its number is listed and its text starts
+like the listed title (`src/parsing/outline.py`). Front matter (Highlights and the
+contents, which repeat every heading) is labelled `Highlights` and not split; the
+boxed warning, Medication Guide and Instructions for Use get their own names. Every
+other chunk inherits the section in force, across page breaks, so a citation
+always names a section. On the three test labels this found every listed section
+(53/53, 68/68, 77/77), produced none that is not listed, and cut chunks without a
+section from about 30% to one per label (the bare "FULL PRESCRIBING INFORMATION"
+title line).
+
 **One text source per page.** A page's text is either its text layer or OCR
 (`PageRecord.text_source`), never both concatenated — that puts near-duplicate
 content into one embedding and dilutes it.
@@ -709,11 +724,19 @@ token is accepted without verification and mapped to the default tenant.
 Tenant isolation is enforced in the repository, but nothing yet establishes who
 the caller is.
 
-**Some wrapped lines are read as section headings.** A line starting with a
-number followed by a period, such as a numbered list item (`1. Provide NASA with
-data…`) or a wrapped reference (`3.3 of AFP) that…`), is detected as a clause
-heading, giving chunks false `§` labels. It affects section labels and chunk
-boundaries, not which text is indexed.
+**Contracts can still get false section headings.** Documents with a contents
+list (FDA labels) only accept listed headings. Without one, the clause pattern is
+used, and a line starting with a number and a period — a numbered list item
+(`1. Provide NASA with data…`) or a wrapped reference (`3.3 of AFP) that…`) — is
+still read as a heading. It affects section labels and chunk boundaries, not which
+text is indexed.
+
+**Text can come out of a page in the wrong order.** PyMuPDF returns text in the
+file's internal order, which is usually reading order but not always: on Eliquis
+p. 9 the three headings `3`, `4`, `5` come first and the bullet text under `3`
+comes after `5`, so the tablet strengths are labelled § 5. Position-sorted
+extraction (`get_text(sort=True)`) fixes that page; it is not enabled yet because
+it changes the text of every page of every document and needs its own evaluation.
 
 **Comparisons across tables are out of reach.** "Which milestone pays the most?"
 needs all ten CSP table pages at once; page-level retrieval returns some of them.
