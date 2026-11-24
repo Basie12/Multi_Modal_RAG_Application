@@ -200,9 +200,9 @@ by label + page. Measured on `main` `cdafa16`, in memory, generation on Bedrock
 | Metric | Value | Meaning |
 |---|---|---|
 | Numeric exactness | **1.000** | Share of expected doses, rates and ratios the answer states exactly (35 answers) |
-| Citation coverage | 0.876 | Share of factual claims carrying a valid citation |
-| Correct abstention | 0.750 (6/8) | Unanswerable questions refused (threshold or model) |
-| False-answer rate | 0.250 (2/8) | Unanswerable questions answered anyway |
+| Citation coverage | 0.896 | Share of factual claims carrying a valid citation |
+| Correct abstention | 0.875 (7/8) | Unanswerable questions refused (threshold or model) |
+| False-answer rate | 0.125 (1/8) | Unanswerable questions answered anyway |
 | Missed-answer rate | 0.022 (1/45) | Answerable questions refused |
 | Latency p50 / p95 | ~7.5 s / ~16 s | Retrieval + generation, laptop CPU for the reranker |
 
@@ -212,11 +212,12 @@ by label + page. Measured on `main` `cdafa16`, in memory, generation on Bedrock
   doses, rates, hazard ratios and their confidence intervals.
 - **The missed answer is not a refusal**: the Bedrock call for `keytruda_04`
   failed during the run, and a failed generation is reported as an abstention.
-- **Two false answers.** `none_05` (heparin-induced thrombocytopenia) is a correct
-  refusal the citation check does not recognise ("The sources cannot answer this
-  question" — see [Known issues](#known-issues)); counted as refused, correct
-  abstention is 0.875. `none_08`, a patient-specific question, is declined as
-  medical advice but answered with cited label facts.
+- **One false answer**: `none_08`, a patient-specific question, is declined as
+  medical advice but answered with cited label facts (see
+  [Known issues](#known-issues)). The model refused the other unanswerable
+  questions that got past the threshold. (Answers from that run re-scored with
+  the current citation check, which recognises an uncited "The sources cannot
+  answer this question" as a refusal.)
 - **Hit@1 misses** are mostly answers printed in several places where the
   reranker prefers a neighbouring passage first (Recall@5 is still 0.944). The
   two figure questions rank their figure 2nd and 3rd, behind text that mentions
@@ -697,10 +698,10 @@ PyMuPDF and the models leak.
 
 **Abstention catches off-topic questions; the model handles the rest.** The
 threshold refuses 4 of 8 unanswerable questions; the others reach the model,
-which declined all but one in the last run. The citation check misses some
-refusal wordings ("The sources cannot answer this question", "a review of the
-full prescribing information would be needed"), so such an answer is scored as
-an uncited false answer.
+which declined all but one in the last run. A refusal is recognised when the
+answer makes no factual claim, or cites nothing and says it cannot answer; a
+refusal that cites sources and words its "no" in an unanticipated way can still
+be scored as an answer.
 
 **Patient-specific questions get label facts.** Asked whether an 82-year-old,
 58 kg patient should switch to XARELTO, the model declines to advise and then
