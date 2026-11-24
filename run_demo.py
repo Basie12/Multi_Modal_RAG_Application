@@ -1,22 +1,24 @@
 from qdrant_client import QdrantClient
+
+from config.settings import settings
+from src.core.context import system_context
+from src.generation import GenerationService
 from src.ingestion import IngestionPipeline
 from src.repositories.qdrant_repo import QdrantRepository
 from src.retrieval import RetrievalService
-from src.generation import GenerationService
-from src.core.context import system_context
 
 repo = QdrantRepository(client=QdrantClient(path="./data/qdrant"))
 ing = IngestionPipeline(repository=repo)
-# Both demo contracts; document_id = file name, which the golden set expects.
-for result in ing.ingest_directory("data"):
+# The three labels; document_id = file name (keytruda, eliquis, xarelto), which the golden set expects.
+for result in ing.ingest_directory(settings.data_dir):
     print(result.summary())
 
 gen = GenerationService(retrieval=RetrievalService(repository=repo, embedder=ing.embedder))
 ctx = system_context()
 
-for q in ["How much is NASA paying SpaceX for CSP Milestone 1?",
-          "When is the Starship orbital flight attempt scheduled under CCSC2?",   # answered from the milestone table
-          "What is the late-delivery penalty rate?"]:  # in neither document: should abstain
+for q in ["What is the recommended ELIQUIS dose for nonvalvular atrial fibrillation, and when is it reduced?",
+          "In ARISTOTLE, what was the major bleeding hazard ratio for ELIQUIS versus warfarin?",   # answered from a table
+          "What is the price of a 30-day supply of XARELTO?"]:  # in no label: should abstain
     a = gen.answer(q, ctx)
     print()
     print("Q:", q)

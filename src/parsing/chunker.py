@@ -34,11 +34,12 @@ from src.parsing.outline import (
 NAMED_PARTS = {FRONT_MATTER, BOXED_WARNING, *NAMED_SECTIONS.values()}
 FIGURE_OCR_CHARS = 600
 
-# Contract section headings: "7.", "7.3", "7.3.2", "Section 7.3", "Article IV".
+# Fallback section headings, for a PDF without its own contents list:
+# "7.", "7.3", "7.3.2", "Section 7.3", "Article IV".
 #
 # Bare numbers need a trailing "." or ")" (or a multi-level "7.3"), and Roman
 # numerals need a keyword. Otherwise scanned/wrapped text produces false
-# headings: "Milestone\n1 (Capability A-C)" -> "1", "Appendix\n2: SpaceX" -> "2",
+# headings: "Milestone\n1 (Capability A-C)" -> "1", "Appendix\n2: Criteria" -> "2",
 # "C. Within 30 days" -> "C", "i i System Requirements" -> "i".
 SECTION_PATTERN = re.compile(
     r"^\s*(?:"

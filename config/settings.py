@@ -50,7 +50,8 @@ class Settings(BaseSettings):
     # Paths
     # ------------------------------------------------------------
     project_root: Path = PROJECT_ROOT
-    data_dir: Path = PROJECT_ROOT / "data"
+    data_dir: Path = PROJECT_ROOT / "data" / "fda" / "pdf"
+    """The corpus: FDA prescribing information PDFs (DailyMed)."""
     output_dir: Path = Path(
         os.getenv("OUTPUT_DIR", str(PROJECT_ROOT / "data" / "parsed_pdf_output"))
     )
@@ -178,11 +179,11 @@ class Settings(BaseSettings):
     guessed: `python -m evaluation.runner calibrate --golden ...` measures the
     score of every golden question and suggests the highest value that never
     refuses an answerable question whose evidence was retrieved. On the FDA
-    label corpus (bge-reranker-v2-m3, evaluation/golden_set_labels.jsonl, 53
+    label corpus (bge-reranker-v2-m3, evaluation/golden_set.jsonl, 53
     questions, AUC 0.964) that is 0.62: it catches 4 of 8 unanswerable
     questions before the LLM (price, grapefruit, dabigatran, reversal agents)
     and refuses no answerable one (the lowest scores 0.69). The model declines
-    most of the rest itself. The contract corpus calibrated to 0.39.
+    most of the rest itself.
     Recalibrate when the corpus or reranker changes.
     """
 

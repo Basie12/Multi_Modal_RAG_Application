@@ -13,7 +13,7 @@ list their real sections up front ("FULL PRESCRIBING INFORMATION: CONTENTS"),
 so a line is a heading only when its number is in that list AND its text
 starts like the listed title.
 
-Documents without such a list (contracts) get no outline, and the chunker
+Documents without such a list get no outline, and the chunker
 falls back to its numeric pattern.
 """
 

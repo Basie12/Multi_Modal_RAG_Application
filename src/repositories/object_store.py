@@ -15,7 +15,7 @@ Keys are content-addressed:
 
     {tenant_id}/originals/{sha256}.pdf
 
-which gives deduplication for free — re-uploading an identical contract
+which gives deduplication for free — re-uploading an identical label
 resolves to a key that already exists, and costs one hash instead of a
 full parse and re-embed.
 

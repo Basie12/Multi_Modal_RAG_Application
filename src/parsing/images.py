@@ -5,7 +5,7 @@ src/parsing/images.py
 Embedded image extraction, deduplicated by content hash.
 
 V1 extracted, wrote, and OCR'd every image on every page — so a letterhead
-logo on a 400-page contract was processed 400 times. Deduplication happens
+logo on a 400-page document was processed 400 times. Deduplication happens
 on the image bytes rather than the xref, because the same logo often has a
 different xref on each page.
 """

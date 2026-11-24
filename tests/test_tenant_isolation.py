@@ -18,7 +18,7 @@ from src.repositories.qdrant_repo import QdrantRepository, TenantFilterMissing, 
 
 A, B = "tenant_A", "tenant_B"
 WS = "ws_default"
-DOC, VERSION = "NASA_SpaceX_CSP_Space_Act_Agreement_2022", "NASA_SpaceX_CSP_Space_Act_Agreement_2022_abc123"
+DOC, VERSION = "eliquis", "eliquis_abc123"
 N = 3
 
 

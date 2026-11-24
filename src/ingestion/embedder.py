@@ -12,7 +12,7 @@ Two reasons for the indirection:
   - Tests and CI need to run the full pipeline without downloading a
     model. HashEmbedProvider gives deterministic vectors offline.
 
-Caching is by chunk content hash. Contract boilerplate repeats heavily
+Caching is by chunk content hash. Label boilerplate repeats heavily
 across a portfolio, so the same clause text should be embedded once
 regardless of how many documents contain it.
 """
