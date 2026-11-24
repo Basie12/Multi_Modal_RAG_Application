@@ -155,3 +155,27 @@ def test_version_flip_is_scoped_to_its_tenant(both: QdrantRepository):
 def test_version_flip_requires_a_tenant(both: QdrantRepository):
     with pytest.raises(TenantFilterMissing):
         both.set_version_current("", VERSION, is_current=False)
+
+
+# ------------------------------------------------------------
+# Two workers creating the collection at once
+# ------------------------------------------------------------
+
+def _racing_repo(client, monkeypatch):
+    """A repository that, like a second worker, checked before the first created it."""
+    repo = QdrantRepository(client=client, collection="race")
+    monkeypatch.setattr(client, "collection_exists", lambda name: False)
+    return repo
+
+
+def test_a_collection_created_concurrently_is_used_not_an_error(monkeypatch):
+    client = QdrantClient(":memory:")
+    QdrantRepository(client=client, collection="race").ensure_collection(dimension=8)   # first worker
+    _racing_repo(client, monkeypatch).ensure_collection(dimension=8)                     # used to fail the job
+
+
+def test_a_concurrent_collection_of_the_wrong_width_is_still_refused(monkeypatch):
+    client = QdrantClient(":memory:")
+    QdrantRepository(client=client, collection="race").ensure_collection(dimension=8)
+    with pytest.raises(ValueError, match="dimensions"):
+        _racing_repo(client, monkeypatch).ensure_collection(dimension=16)
