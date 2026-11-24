@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 ARG PYTHON_VERSION=3.12
 ARG EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
+ARG RERANKER_MODEL=BAAI/bge-reranker-v2-m3
 
 FROM python:${PYTHON_VERSION}-slim AS deps
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
@@ -11,37 +12,52 @@ COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install -r requirements.txt fastapi "uvicorn[standard]" \
         sse-starlette python-multipart celery redis boto3
+# The reranker: CPU-only torch (the CUDA build is ~2 GB larger and Fargate has
+# no GPU), then sentence-transformers for the cross-encoder. Without it the API
+# serves fused hybrid order and never abstains.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install "torch==2.13.*" --index-url https://download.pytorch.org/whl/cpu \
+    && uv pip install "sentence-transformers==6.0.*"
 
 # Models baked in: Fargate storage is ephemeral, so a runtime download
 # happens on every cold start.
 FROM deps AS models
 ARG EMBEDDING_MODEL
-ENV HF_HOME=/models
+ARG RERANKER_MODEL
+# fastembed caches in $TMPDIR/fastembed_cache unless told otherwise; that path
+# was not copied, so the embedder was downloaded again at every start.
+ENV HF_HOME=/models FASTEMBED_CACHE_PATH=/models/fastembed
 RUN mkdir -p /models && python -c "\
 from fastembed import TextEmbedding, SparseTextEmbedding; \
 TextEmbedding(model_name='${EMBEDDING_MODEL}'); \
 SparseTextEmbedding(model_name='Qdrant/bm25')"
+# ~2.2 GB; baked in for the same reason as the embedder.
+RUN python -c "from sentence_transformers import CrossEncoder; CrossEncoder('${RERANKER_MODEL}')"
 
 FROM python:${PYTHON_VERSION}-slim AS runtime
 ARG EMBEDDING_MODEL
+ARG RERANKER_MODEL
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     VIRTUAL_ENV=/opt/venv PATH="/opt/venv/bin:$PATH" \
-    HF_HOME=/models EMBEDDING_MODEL=${EMBEDDING_MODEL} PYTHONPATH=/app
+    HF_HOME=/models FASTEMBED_CACHE_PATH=/models/fastembed EMBEDDING_MODEL=${EMBEDDING_MODEL} RERANKER_MODEL=${RERANKER_MODEL} \
+    HF_HUB_OFFLINE=1 PYTHONPATH=/app
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid 1001 app \
     && useradd --system --uid 1001 --gid app --create-home app
 COPY --from=deps   /opt/venv /opt/venv
-COPY --from=models /models   /models
+# --chown on the COPY: a later `chown -R` would duplicate the 2+ GB of models in a new layer.
+COPY --from=models --chown=app:app /models /models
 WORKDIR /app
 COPY --chown=app:app config/ ./config/
 COPY --chown=app:app src/ ./src/
 COPY --chown=app:app logger/ ./logger/
 COPY --chown=app:app exception/ ./exception/
 COPY --chown=app:app prompt_library/ ./prompt_library/
-RUN chown -R app:app /models
 USER app
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+# The models are baked in (HF_HUB_OFFLINE: no Hub lookups, which otherwise
+# retry for ~45 s when the task has no internet route); loading takes seconds.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
     CMD curl -fsS http://localhost:8000/health || exit 1
 CMD ["uvicorn","src.api.main:app","--host","0.0.0.0","--port","8000","--proxy-headers"]
