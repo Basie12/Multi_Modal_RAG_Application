@@ -93,6 +93,35 @@ class QdrantRepository:
             self._client.delete_collection(self.collection)
             exists = False
 
+        if not exists:
+            try:
+                self._client.create_collection(
+                    collection_name=self.collection,
+                    vectors_config={
+                        DENSE: models.VectorParams(
+                            size=dimension, distance=models.Distance.COSINE
+                        )
+                    },
+                    sparse_vectors_config=(
+                        {SPARSE: models.SparseVectorParams()} if with_sparse else None
+                    ),
+                )
+                logger.info(
+                    "collection_created",
+                    collection=self.collection,
+                    dimension=dimension,
+                    sparse=with_sparse,
+                )
+            except Exception as exc:
+                # Two workers starting on an empty index both see "absent" and
+                # both create it; the second gets 409 "already exists". That is
+                # the outcome it wanted, so continue (and check the width the
+                # winner chose) instead of failing the ingest job.
+                if not _already_exists(exc):
+                    raise
+                logger.info("collection_created_concurrently", collection=self.collection)
+                exists = True
+
         if exists:
             # A collection's vector size is fixed at creation. Changing
             # EMBEDDING_MODEL without recreating it leaves every query
@@ -107,25 +136,6 @@ class QdrantRepository:
                     f"{dimension}. Recreate the collection and re-ingest, "
                     f"or set EMBEDDING_MODEL back to the one that built it."
                 )
-
-        if not exists:
-            self._client.create_collection(
-                collection_name=self.collection,
-                vectors_config={
-                    DENSE: models.VectorParams(
-                        size=dimension, distance=models.Distance.COSINE
-                    )
-                },
-                sparse_vectors_config=(
-                    {SPARSE: models.SparseVectorParams()} if with_sparse else None
-                ),
-            )
-            logger.info(
-                "collection_created",
-                collection=self.collection,
-                dimension=dimension,
-                sparse=with_sparse,
-            )
 
         self._ensure_payload_indexes()
 
@@ -500,3 +510,10 @@ class QdrantRepository:
         logger.info(
             "document_deleted", tenant_id=tenant_id, document_id=document_id
         )
+
+
+def _already_exists(exc: Exception) -> bool:
+    """Qdrant's answer to creating a collection that is already there
+    (HTTP 409 over REST; ALREADY_EXISTS over gRPC)."""
+    status = getattr(exc, "status_code", None)
+    return status == 409 or "already exists" in str(exc).lower()
