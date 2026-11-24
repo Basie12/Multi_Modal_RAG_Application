@@ -62,6 +62,13 @@ IN_THE_SOURCES = re.compile(
     r"the\s+(?:provided\s+|available\s+|numbered\s+|retrieved\s+)?(?:sources?|labels?|excerpts?|documents?)\b",
     re.I,
 )
+# An explicit "I can't answer this", wherever it sits in the answer.
+DECLINES = re.compile(
+    r"\b(?:cannot|can't|can not|unable to|not able to)\s+(?:be\s+)?"
+    r"(?:answer(?:ed)?|determine(?:d)?|confirm(?:ed)?|provide (?:an? )?answer)\b"
+    r"|\bno information\b|\bdo(?:es)?\s*n[o']t\s+contain\b",
+    re.I,
+)
 TABLE_ROW = re.compile(r"^\s*\|")
 TABLE_RULE = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
 NEGATION = re.compile(r"\b(?:no|not|none|neither|nor)\b|n't\b", re.I)
@@ -102,6 +109,8 @@ class CitationReport(BaseModel):
     uncited_sentences: list[str] = Field(default_factory=list)
     hallucinated_markers: list[int] = Field(default_factory=list)
     total_sentences: int = 0
+    declines: bool = False
+    """The answer explicitly declines ("cannot answer", "no information")."""
 
     @property
     def coverage(self) -> float:
@@ -116,8 +125,12 @@ class CitationReport(BaseModel):
     @property
     def is_refusal(self) -> bool:
         """The model declined: the answer makes no factual claim (it may
-        still cite sources while saying what they do cover)."""
-        return self.total_sentences == 0
+        still cite sources while saying what they do cover), or it cites
+        nothing and says it cannot answer. A refusal can wrap its "no" in
+        sentences no wording list anticipates ("A review of the full
+        prescribing information would be needed"); with no citation, they
+        support nothing, so they do not turn it into an answer."""
+        return self.total_sentences == 0 or (self.declines and not self.cited_markers)
 
     @property
     def is_grounded(self) -> bool:
@@ -303,6 +316,7 @@ def verify(answer: str, citations: list[Citation]) -> CitationReport:
         uncited_sentences=uncited,
         hallucinated_markers=hallucinated,
         total_sentences=len(factual),
+        declines=bool(DECLINES.search(answer)),
     )
 
 

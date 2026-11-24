@@ -128,3 +128,20 @@ def test_cited_markdown_blocks_are_covered(answer):
 ])
 def test_refusals_that_describe_the_sources_are_refusals(answer):
     assert _report(answer).is_refusal
+
+
+def test_an_uncited_explicit_refusal_is_a_refusal_whatever_else_it_says():
+    # none_05 in the final label eval: no citation, an explicit "cannot answer",
+    # and a pointer sentence no wording list anticipated.
+    answer = ("Based on the provided sources, there is no information indicating that XARELTO is approved "
+              "for heparin-induced thrombocytopenia (HIT). The sources cover postmarketing experience and "
+              "bleeding data, none of which address HIT as an indication.\n\nThe sources cannot answer this "
+              "question. A review of the full XARELTO prescribing information's indications section would be "
+              "needed to definitively address this.")
+    assert _report(answer).is_refusal
+
+
+def test_a_cited_answer_that_mentions_a_gap_is_still_an_answer():
+    report = _report("The adult dose is 200 mg every 3 weeks [1]. The label cannot determine dosing for "
+                     "rheumatoid arthritis.")
+    assert not report.is_refusal
