@@ -59,7 +59,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
 | Tests + CI | **Working** | 131 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
-| Abstention | **Calibrated** | Threshold measured on all 60 questions (0.60); catches off-topic questions only — see [Abstention](#abstention) |
+| Abstention | **Calibrated** | Threshold measured on all 60 questions (0.39 on the reranker's probability); catches off-topic questions only — see [Abstention](#abstention) |
 | Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
 
 ---
@@ -128,7 +128,7 @@ with a job id; everything expensive happens in the worker.
    caller's tenant filter.
 2. **Rerank**: the cross-encoder reads question and chunk together and reorders
    the top `RERANK_TOP_N` (50).
-3. **Abstain?** If the top rerank score is below `ABSTAIN_THRESHOLD` (0.60,
+3. **Abstain?** If the top rerank score is below `ABSTAIN_THRESHOLD` (0.39,
    calibrated — see [Abstention](#abstention)), refuse without calling the model.
 4. **Build context** (`src/generation/context_builder.py`): the top
    `CONTEXT_TOP_K` (6) chunks become numbered sources `[1]…[n]`, with a slot made
@@ -211,33 +211,45 @@ questions** (`python -m evaluation.runner calibrate`, notebook §11), not guesse
 
 | Group | Top rerank score |
 |---|---|
-| Unanswerable (8) | 0.580 · 0.626 · 0.642 · 0.656 · 0.680 · 0.712 · 0.725 · 0.728 |
-| Answerable, evidence retrieved (51) | 0.614 – 0.731 (49 of them ≥ 0.69) |
-| Answerable, evidence not retrieved (1) | 0.566 (`eval_009`) |
+Scores are the cross-encoder's probability that the passage answers the question
+(0–1).
+
+| Group | Top rerank score |
+|---|---|
+| Unanswerable (8) | 0.324 · 0.514 · 0.586 · 0.646 · 0.756 · 0.906 · 0.967 · 0.986 |
+| Answerable, evidence retrieved (51) | 0.466 – 0.99 (43 of them ≥ 0.9; the two lowest are table questions) |
+| Answerable, evidence not retrieved (1) | 0.267 (`eval_009`) |
 
 The score separates the groups only moderately (AUC 0.84). Thresholds compared:
 
 | Threshold | Unanswerable caught | Answerable refused | …with evidence in context |
 |---|---|---|---|
-| 0.35 (old) | 0 / 8 | 0 | 0 |
-| **0.60 (current)** | **1 / 8** | **1** | **0** |
-| 0.65 | 3 / 8 | 3 | 2 |
-| 0.70 | 5 / 8 | 4 | 3 |
+| **0.39 (current)** | **1 / 8** | **1** | **0** |
+| 0.50 | 1 / 8 | 3 | 2 |
+| 0.60 | 3 / 8 | 3 | 2 |
+| 0.80 | 5 / 8 | 3 | 2 |
+| 0.90 | 5 / 8 | 9 | 8 |
 
 **Rule:** the highest threshold that never refuses an answerable question whose
 evidence reached the model's context. Abstention runs before generation, so a
-false refusal there discards evidence the model already had. At 0.60 the
+false refusal there discards evidence the model already had. At 0.39 the
 off-topic arbitration question is refused, and so is `eval_009`, whose evidence
 retrieval never finds. Retrieval-only eval: correct abstention 0.125, missed-answer
 rate 0.019, retrieval metrics unchanged.
 
 **What it cannot do:** the three trap questions (a per-gigabyte price, a Gbps data
-rate, an empty Appendix 2) score 0.71–0.73, like real answers, because the sources
-discuss exactly those topics. The reranker measures topical relevance, not whether
+rate, an empty Appendix 2) score 0.91–0.99, as high as real answers, because the
+sources discuss exactly those topics. The reranker measures topical relevance, not whether
 the answer is present; those refusals are the model's job (system prompt + citation
 check), and measuring them needs a run with generation.
 
 Recalibrate whenever the corpus, the reranker or `CONTEXT_TOP_K` changes.
+
+**Scores used to be squashed.** Until the reranker was fixed, `CrossEncoder.predict`
+(which already applies the model's sigmoid) was followed by a second sigmoid, so
+every score fell between ~0.50 and 0.73 (an unrelated pair: 0.000016 → 0.500004)
+and the threshold was 0.60. The reranker now asks for raw logits and applies one
+sigmoid; ranking and refusal decisions are identical, only the scale changed.
 
 ---
 
@@ -525,7 +537,7 @@ validated at import). Run `python config/settings.py` to print what resolved.
 | `RERANK_TOP_N` | `50` | Candidates the cross-encoder reorders; the main latency knob |
 | `CONTEXT_TOP_K` | `6` | Sources passed to the model |
 | `FIGURE_SLOT_WINDOW` | `10` | If no figure is among the `CONTEXT_TOP_K` sources but one ranks within this many, it replaces the last source so the model gets the image. `0` disables |
-| `ABSTAIN_THRESHOLD` | `0.60` | Refuse below this top rerank score. Calibrated with `evaluation.runner calibrate`; recalibrate when the corpus or reranker changes |
+| `ABSTAIN_THRESHOLD` | `0.39` | Refuse below this top rerank score. Calibrated with `evaluation.runner calibrate`; recalibrate when the corpus or reranker changes |
 | `LLM_PROVIDER` | auto | `bedrock` / `anthropic` / `openai`; auto-detect, else offline echo stub |
 | `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-4-6` | Bedrock inference profile |
 | `GENERATION_MODEL` / `LLM_API_KEY` | — | Model and key for Anthropic / OpenAI |
@@ -743,7 +755,7 @@ text differ. The cache is in memory, so it resets with the process.
 
 ## Known issues
 
-**Abstention only catches off-topic questions.** The calibrated threshold (0.60)
+**Abstention only catches off-topic questions.** The calibrated threshold (0.39)
 refuses 1 of 8 unanswerable questions without refusing any answerable one whose
 evidence was retrieved; the rest, including all three traps, score like real
 answers and reach the model. See [Abstention](#abstention). Measuring the model's
@@ -777,13 +789,6 @@ it changes the text of every page of every document and needs its own evaluation
 **Comparisons across tables are out of reach.** "Which milestone pays the most?"
 needs all ten CSP table pages at once; page-level retrieval returns some of them.
 This is `eval_009`, the only miss with reranking.
-
-**Reranker scores are squashed twice.** `CrossEncoder.predict` already returns a
-probability, and `CrossEncoderReranker` applies a second sigmoid, so every score
-lands between about 0.50 and 0.73 (an unrelated pair: 0.000016 → 0.500004). This
-is the "scores floor around 0.5" behaviour. Ranking is unaffected (both steps
-preserve order) and the 0.60 abstention threshold was calibrated on this scale, so
-results are consistent; fixing it means recalibrating, in its own change.
 
 **Figure images are local files.** `image_uri` is a path under `OUTPUT_DIR` on the
 machine that parsed the document. In one process (local runs, the notebook) the
