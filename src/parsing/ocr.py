@@ -31,6 +31,30 @@ _NUMBER = re.compile(r"[$€£]?\(?\d[\d,]*(?:\.\d+)*\)?(?:\(\w{1,3}\))*%?")
 _CONFUSED = re.compile(r"[a-z]I[a-z]|_")
 
 
+_REAL_WORD = re.compile(r"[A-Za-z]{3,}")
+MIN_WORDS_TO_KEEP = 3
+
+
+def needs_ocr(selectable_text: str, min_chars: int) -> bool:
+    """Whether a page's text layer is too thin to use, so OCR should replace it.
+
+    Short is not the same as empty. A figure page's text layer is often just
+    its caption ("Figure 21: Kaplan-Meier Curve for Overall Survival in
+    KEYNOTE-B15", 65 chars): that caption is the only text saying what the
+    figure is, while OCR of the plot is axis ticks and garbage. So a short
+    layer is replaced only when it has no real words (blank, a page number,
+    "Page 3 of 40"). The figure itself goes through the image path. Scanned
+    pages are handled separately (see OcrRunner.prefer_ocr).
+    min_chars <= 0 forces OCR everywhere (V1 behaviour, for A/B runs).
+    """
+    if min_chars <= 0:
+        return True
+    text = selectable_text.strip()
+    if len(text) >= min_chars:
+        return False
+    return len(_REAL_WORD.findall(text)) < MIN_WORDS_TO_KEEP
+
+
 def text_quality(text: str) -> float:
     """Share of tokens that look like real words or numbers (0..1).
 
@@ -90,12 +114,11 @@ class OcrRunner:
 
         A page with substantial selectable text is digital-native; running
         Tesseract on it burns CPU to produce a worse copy of text already
-        extracted. Set OCR_MIN_CHARS=0 to force OCR everywhere, which
-        reproduces V1 behaviour for A/B measurement.
+        extracted. A short layer with real words (a figure caption) is kept
+        too; see needs_ocr. Set OCR_MIN_CHARS=0 to force OCR everywhere,
+        which reproduces V1 behaviour for A/B measurement.
         """
-        if self.min_chars <= 0:
-            return True
-        return len(selectable_text.strip()) < self.min_chars
+        return needs_ocr(selectable_text, self.min_chars)
 
     @staticmethod
     def prefer_ocr(

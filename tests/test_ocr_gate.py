@@ -109,3 +109,69 @@ def test_effective_text_follows_source():
     assert page.effective_text == "layer"
     page.text_source = "ocr"
     assert page.effective_text == "ocr"
+
+
+# ------------------------------------------------------------
+# Short text layers: figure captions are kept, blank pages are OCR'd
+# ------------------------------------------------------------
+
+from src.parsing.ocr import needs_ocr                      # noqa: E402
+from src.parsing.page_text import PageTextExtractor        # noqa: E402
+
+CAPTION = "Figure 21: Kaplan-Meier Curve for Overall Survival in KEYNOTE-B15"   # Keytruda p168
+
+
+@pytest.mark.parametrize("text, expected", [
+    (CAPTION, False),                   # 65 chars but real words: keep the caption
+    ("", True),                         # blank page (Keytruda carton art)
+    ("12", True),                       # page number only
+    ("Page 3 of 40", True),             # running footer only
+    ("Figure 3", True),                 # a bare label carries too little to keep
+    ("x" * 120, False),                 # long enough: never OCR
+])
+def test_needs_ocr(text, expected):
+    assert needs_ocr(text, min_chars=100) is expected
+
+
+def test_min_chars_zero_still_forces_ocr():
+    assert needs_ocr(CAPTION, min_chars=0) is True
+
+
+class FakeOcr:
+    """Stands in for OcrRunner: same gate, records whether OCR ran."""
+
+    min_chars = 100
+
+    def __init__(self):
+        self.calls = 0
+
+    def should_ocr(self, text):
+        return needs_ocr(text, self.min_chars)
+
+    def run(self, image_path):
+        self.calls += 1
+        return "100 Overall Survival (%) tt 1 HIRE t itl 0 6 12 18 24"    # what OCR of a plot looks like
+
+
+def _figure_page(caption: str, fraction: float = 0.5) -> pymupdf.Document:
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    if caption:
+        page.insert_text((72, 60), caption, fontsize=9)
+    page.insert_image(pymupdf.Rect(72, 80, 72 + 468 * fraction, 80 + 600 * fraction), stream=_png())
+    return doc
+
+
+def test_figure_page_keeps_its_caption_and_skips_ocr(tmp_path):
+    ocr = FakeOcr()
+    record = PageTextExtractor(page_image_dir=tmp_path, ocr=ocr).extract(_figure_page(CAPTION), 0)
+    assert ocr.calls == 0
+    assert record.text_source == "text_layer" and record.effective_text.startswith("Figure 21")
+    assert record.ocr_skipped_reason.startswith("short_text_layer_kept")
+
+
+def test_blank_page_with_an_image_is_still_ocrd(tmp_path):
+    ocr = FakeOcr()
+    record = PageTextExtractor(page_image_dir=tmp_path, ocr=ocr).extract(_figure_page(""), 0)
+    assert ocr.calls == 1
+    assert record.text_source == "ocr" and record.ocr_applied

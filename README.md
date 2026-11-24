@@ -57,7 +57,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | API | **Working** | Upload, presigned commit, job status, chat, streamed chat, search-only, health |
 | Containers | **Working** | Compose: api, worker, redis, qdrant, minio (+ bucket init), postgres |
 | Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
-| Tests + CI | **Working** | 106 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 115 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
 | Abstention | **Calibrated** | Threshold measured on all 60 questions (0.60); catches off-topic questions only — see [Abstention](#abstention) |
 | Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
@@ -111,7 +111,7 @@ with a job id; everything expensive happens in the worker.
 | Stage | Module | What it does |
 |---|---|---|
 | Page text | `src/parsing/page_text.py` | PyMuPDF text layer per page; renders a page only when OCR will run |
-| OCR gate | `src/parsing/ocr.py` | Tesseract runs when a page has < `OCR_MIN_CHARS` characters, **or** is a scan (one image covers ≥ `OCR_SCAN_COVERAGE` of it). On a scan with a text layer, the better of the two readings by `text_quality` is kept. A page always has exactly one text source. |
+| OCR gate | `src/parsing/ocr.py` | Tesseract runs when a page has < `OCR_MIN_CHARS` characters and no real words (a short layer with words, such as a figure caption, is kept), **or** is a scan (one image covers ≥ `OCR_SCAN_COVERAGE` of it). On a scan with a text layer, the better of the two readings by `text_quality` is kept. A page always has exactly one text source. |
 | Images | `src/parsing/images.py` | Embedded images, deduplicated by content hash, tiny/thin ones filtered, full-page scans flagged `is_page_scan` and not OCR'd twice |
 | Tables | `src/parsing/tables.py` | pdfplumber; markdown + CSV per table; row 0 is promoted to column names only when it looks like labels |
 | Chunking | `src/parsing/chunker.py`, `src/parsing/outline.py` | Splits on section headings — from the document's own contents list when it has one (FDA labels), otherwise a clause pattern (`ARTICLE 4`, `7.3`, `12.`) — packs to `CHUNK_SIZE_TOKENS` with overlap, and labels every chunk with the section it belongs to (carried across chunk and page breaks) in a contextual prefix: document title, page, section |
@@ -511,7 +511,7 @@ validated at import). Run `python config/settings.py` to print what resolved.
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `OUTPUT_DIR` | `data/parsed_pdf_output` | Where parse debug artifacts are written |
 | `TESSERACT_CMD` | from `PATH` | Tesseract binary |
-| `OCR_MIN_CHARS` | `100` | OCR a page with fewer selectable characters. `0` forces OCR everywhere |
+| `OCR_MIN_CHARS` | `100` | OCR a page with fewer selectable characters, unless that short text has real words (a figure caption). `0` forces OCR everywhere |
 | `OCR_SCAN_COVERAGE` | `0.85` | A page whose largest image covers this share is a scan and is re-OCR'd. `> 1` disables |
 | `OCR_QUALITY_MARGIN` | `0.05` | On a scan, Tesseract replaces the text layer unless it scores this much lower |
 | `OCR_LANGUAGE` / `OCR_TIMEOUT_SECONDS` | `eng` / `90` | Tesseract language; per-page timeout |
@@ -541,7 +541,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                                     # 106 tests, ~1 s, no Tesseract, server or network needed
+pytest -q                                                     # 115 tests, ~1 s, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82                 # the same lint CI runs
 ```
 
@@ -549,7 +549,7 @@ ruff check . --isolated --select E9,F63,F7,F82                 # the same lint C
 |---|---|
 | `tests/test_parsing.py` | Clause-heading detection: real headings vs wrapped lines, OCR noise, sub-item letters |
 | `tests/test_outline.py` | Headings from a label's own contents list: hazard ratios, CIs and doses are not headings; front matter labelled `Highlights`; Boxed Warning and Medication Guide named; sections carried across chunks and pages; contracts fall back to the pattern |
-| `tests/test_ocr_gate.py` | Scan detection on in-memory PDFs, `text_quality`, text layer vs OCR choice, `effective_text` |
+| `tests/test_ocr_gate.py` | Scan detection on in-memory PDFs, `text_quality`, text layer vs OCR choice, `effective_text`; short text layers: figure captions kept, blank pages OCR'd (fake OCR engine, no Tesseract) |
 | `tests/test_tables.py` | Header promotion vs headerless tables |
 | `tests/test_tenant_isolation.py` | Two tenants ingesting the same contract (same `document_id` and `version_id`): both keep their chunks, dense and hybrid search return only the caller's tenant, version flips stay in their tenant, point ids differ across tenants and workspaces, a missing tenant raises. Runs on an in-memory Qdrant |
 | `tests/test_calibration.py` | Threshold selection rule, sweep and AUC on synthetic scores |
@@ -644,6 +644,16 @@ always names a section. On the three test labels this found every listed section
 (53/53, 68/68, 77/77), produced none that is not listed, and cut chunks without a
 section from about 30% to one per label (the bare "FULL PRESCRIBING INFORMATION"
 title line).
+
+**A short text layer is not an empty one.** On a figure page the text layer is
+often just the caption (`Figure 21: Kaplan-Meier Curve for Overall Survival in
+KEYNOTE-B15`, 65 characters). Replacing every layer under `OCR_MIN_CHARS` with OCR
+swapped that caption, the only text saying what the figure is, for Tesseract's
+reading of the plot (`tt 1 HIRE t itl HOHE HAY…`); on Keytruda that hit 9 pages.
+OCR now replaces a short layer only when it has fewer than three real words (blank
+pages, a page number, "Page 3 of 40"), so the caption becomes its own chunk in the
+right section and blank carton pages are still OCR'd. The figure itself is the
+image path's job.
 
 **One text source per page.** A page's text is either its text layer or OCR
 (`PageRecord.text_source`), never both concatenated — that puts near-duplicate
