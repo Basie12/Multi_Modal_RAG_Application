@@ -221,7 +221,7 @@ class ItemResult(BaseModel):
     def false_answer(self) -> bool:
         """Answered a question that has no supporting evidence.
 
-        The metric that matters most for contract retrieval. A confident
+        The metric that matters most for drug information. A confident
         wrong answer about a liability cap is worse than a refusal
         because it is indistinguishable from a correct one.
         """

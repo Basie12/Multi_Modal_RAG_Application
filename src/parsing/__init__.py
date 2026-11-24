@@ -8,7 +8,7 @@ and each needs to scale on its own signal once workers arrive in Phase 3.
 
     from src.parsing import ComplexPDFParser
 
-    parser = ComplexPDFParser("data/NASA_SpaceX_CCSC2_Space_Act_Agreement_2023.pdf")
+    parser = ComplexPDFParser("data/fda/pdf/eliquis.pdf")
     result = parser.parse()
     print(result.summary())
 """

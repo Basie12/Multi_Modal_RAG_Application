@@ -473,7 +473,7 @@ def main() -> None:
     p.add_argument("--strict", action="store_true", help="Match on chunk IDs.")
     p.add_argument("--offline", action="store_true")
     p.add_argument("--golden", default=str(GOLDEN_SET),
-                   help="Golden set file, e.g. evaluation/golden_set_labels.jsonl")
+                   help="Golden set file (default: evaluation/golden_set.jsonl)")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("calibrate", help="Suggest ABSTAIN_THRESHOLD from rerank scores.")

@@ -4,7 +4,7 @@ src/generation/citations.py
 
 Structured citations, and verification that the model used them.
 
-An answer without verifiable provenance is not usable for contract work.
+An answer without verifiable provenance is not usable for drug information.
 The model is instructed to cite sources as [1], [2]; this module maps
 those markers back to chunks, and flags claims that carry none.
 

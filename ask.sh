@@ -33,8 +33,7 @@ if [ "$#" -gt 0 ]; then
   exit 0
 fi
 
-ask "How much is CSP Milestone 1 worth, and when is it due?"
-ask "When is the first Starship orbital flight attempt scheduled under CCSC2?"
-ask "Under the CSP agreement, what is the most NASA can owe SpaceX if NASA terminates unilaterally?"
-ask "How are disputes between NASA and SpaceX escalated under the CCSC2 agreement?"
-ask "What liquidated damages does SpaceX pay under either agreement if it misses a milestone date?"   # in neither: should refuse
+ask "What is the recommended ELIQUIS dose for nonvalvular atrial fibrillation, and when is it reduced?"
+ask "In ROCKET AF, what was the major bleeding hazard ratio for XARELTO versus warfarin?"
+ask "How should KEYTRUDA be modified for Grade 2 pneumonitis?"
+ask "What is the price of a 30-day supply of ELIQUIS?"   # in no label: should refuse

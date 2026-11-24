@@ -47,7 +47,7 @@ def point_id(
     than creating a duplicate, which makes ingestion safely retryable.
 
     Tenant and workspace must be part of the ID. `version_id` is derived from
-    the file name (and content hash), so the same contract ingested by two
+    the file name (and content hash), so the same label ingested by two
     tenants, or into two workspaces of one tenant, gets the same version_id;
     without them, the second upsert would replace the first scope's points
     and re-stamp them as its own, silently emptying the first one's index.

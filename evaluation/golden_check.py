@@ -10,7 +10,7 @@ correct retrieval into a miss. This check fails when a quote is not
 printed on any of the item's expected pages, when an item has no pages,
 or when a document is missing.
 
-    python -m evaluation.golden_check evaluation/golden_set_labels.jsonl data/fda/pdf
+    python -m evaluation.golden_check evaluation/golden_set.jsonl data/fda/pdf
 
 Text is compared with whitespace collapsed, case ignored and quotes and
 dashes folded, because PDF text wraps lines and uses typographic marks.

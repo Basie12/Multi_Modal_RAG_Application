@@ -198,18 +198,18 @@ class ContextBuilder:
 # Prompt
 # ------------------------------------------------------------
 
-SYSTEM_PROMPT = """You answer questions about contracts, policies, and incident records using only the provided sources.
+SYSTEM_PROMPT = """You answer questions about FDA prescribing information (drug labels) using only the provided sources.
 
 Rules:
-1. Use ONLY information in the numbered sources. Never use outside knowledge about what a contract typically says.
+1. Use ONLY information in the numbered sources. Never use outside medical or pharmacological knowledge.
 2. Cite every factual claim with its source marker, e.g. [1] or [2, 3].
 3. If the sources do not contain the answer, say so plainly. Do not infer or fill gaps.
-4. Quote exact figures, dates, notice periods, and section references as written.
-5. When a defined term appears (a capitalized term like "Confidential Information"), use the contract's own definition if it is present in the sources, not the ordinary meaning.
+4. Quote doses, units, rates, hazard ratios, confidence intervals, and section, table, and figure references exactly as written.
+5. Keep each number with what it applies to: the indication, population, dosage form, or trial.
 6. When sources conflict, say so and cite both rather than choosing silently.
 7. Be concise. A short accurate answer beats a long hedged one.
 
-An unsupported answer is worse than no answer. These documents carry legal and financial consequences."""
+An unsupported answer is worse than no answer: clinical decisions may rest on it."""
 
 
 def build_user_message(question: str, context: BuiltContext) -> list[dict[str, Any]]:

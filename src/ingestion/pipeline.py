@@ -267,7 +267,7 @@ class IngestionPipeline:
 
         Scoped to the tenant *and* workspace: a file indexed in another
         workspace is not visible to this one, so it must be indexed again.
-        Matches on content, not name, so an amended contract saved under the
+        Matches on content, not name, so a revised label saved under the
         same file name is re-indexed, and the same file under a new name is
         not. A failed lookup means "not indexed": a wasted re-index is
         cheaper than a silently skipped document.
@@ -326,7 +326,7 @@ class IngestionPipeline:
 
 if __name__ == "__main__":
     pipeline = IngestionPipeline()
-    # The demo corpus: every PDF in data/ (CSP 2022 + CCSC2 2023).
+    # The corpus: every label PDF in data/fda/pdf (Keytruda, Eliquis, Xarelto).
     for result in pipeline.ingest_directory(settings.data_dir):
         print()
         print(result.summary())

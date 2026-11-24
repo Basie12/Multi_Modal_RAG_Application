@@ -10,7 +10,7 @@ from evaluation.metrics import ExpectedSource, GoldenItem
 from evaluation.runner import load_golden_set
 
 ROOT = Path(__file__).resolve().parent.parent
-LABELS = ROOT / "evaluation" / "golden_set_labels.jsonl"
+LABELS = ROOT / "evaluation" / "golden_set.jsonl"
 PDF_DIR = ROOT / "data" / "fda" / "pdf"
 
 
@@ -71,7 +71,3 @@ def test_label_golden_set_matches_the_label_pdfs():
     assert {i.expected_source.document_id for i in answerable} == {"keytruda", "eliquis", "xarelto"}
     assert {i.content_type for i in answerable} >= {"text", "table", "image"}
 
-
-def test_contract_golden_set_still_loads():
-    items = load_golden_set()
-    assert len(items) == 60 and all(i.evidence == [] for i in items)

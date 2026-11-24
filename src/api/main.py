@@ -69,7 +69,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Multimodal RAG Platform",
-    description="Contract, policy, and incident retrieval with citations.",
+    description="Question answering over FDA prescribing information, with citations.",
     version="0.1.0",
     lifespan=lifespan,
 )

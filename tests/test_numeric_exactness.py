@@ -7,7 +7,7 @@ import pytest
 from evaluation.metrics import ItemResult, number_stated, numeric_exactness, summarize
 from evaluation.runner import load_golden_set
 
-LABELS = Path(__file__).resolve().parent.parent / "evaluation" / "golden_set_labels.jsonl"
+LABELS = Path(__file__).resolve().parent.parent / "evaluation" / "golden_set.jsonl"
 
 
 @pytest.mark.parametrize("expected, answer", [
