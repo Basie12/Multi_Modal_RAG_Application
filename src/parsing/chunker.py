@@ -19,10 +19,11 @@ import re
 from typing import Iterable, Optional
 
 from config.settings import settings
-from src.core.models import Chunk, ContentType, PageRecord, TableRecord
+from src.core.models import Chunk, ContentType, ImageRecord, PageRecord, TableRecord
 from src.parsing.outline import BOXED_WARNING, FRONT_MATTER, NAMED_SECTIONS, SectionOutline
 
 NAMED_PARTS = {FRONT_MATTER, BOXED_WARNING, *NAMED_SECTIONS.values()}
+FIGURE_OCR_CHARS = 600
 
 # Contract section headings: "7.", "7.3", "7.3.2", "Section 7.3", "Article IV".
 #
@@ -82,6 +83,7 @@ class Chunker:
         self.doc_title = doc_title
         self._counter = 0
         self.outline: Optional[SectionOutline] = None
+        self._page_chunks: list[Chunk] = []    # from the last chunk_pages, for figure sections
         """The document's own contents list, when it has one (FDA labels). Set by
         chunk_pages; headings are then matched against it instead of a pattern."""
 
@@ -280,6 +282,56 @@ class Chunker:
                             section_ref=section,
                         )
                     )
+        self._page_chunks = chunks
+        return chunks
+
+    def _section_at(self, page_number: int, caption: Optional[str] = None) -> Optional[str]:
+        """Section of the text chunk printing `caption`, else the section in
+        force at the end of `page_number` (from the last chunk_pages call)."""
+        if caption:
+            needle = " ".join(caption.split())[:50]
+            for chunk in self._page_chunks:
+                if needle in " ".join(chunk.text.split()):
+                    return chunk.section_ref
+        before = [c for c in self._page_chunks if c.page_number <= page_number]
+        return before[-1].section_ref if before else None
+
+    def chunk_figures(self, images: Iterable[ImageRecord]) -> list[Chunk]:
+        """One image chunk per numbered figure.
+
+        Retrieval matches the printed caption plus the figure's OCR text;
+        generation receives the rendered figure itself (metadata image_uri). The chunk takes the
+        section of the text where its caption is printed, so a figure pushed
+        onto the next page still cites the right section.
+        """
+        chunks: list[Chunk] = []
+        for image in images:
+            if not image.is_figure:
+                continue
+            page = image.pages[0]
+            continued = " (continued)" if image.figure_continued else ""
+            text = f"FIGURE{continued}: {image.caption}"
+            # The caption says what the figure is; the figure's own OCR text
+            # adds what it contains ("Number at Risk", arm names, the
+            # interacting drugs of a forest plot), so questions about its
+            # content find it too. OCR numbers are unreliable; the model reads
+            # them from the image itself.
+            ocr = " ".join(image.ocr_text.split())
+            if ocr and not ocr.startswith("[OCR_"):
+                text += f"\nText in the figure (OCR, may be inaccurate): {ocr[:FIGURE_OCR_CHARS]}"
+            chunks.append(
+                self._make_chunk(
+                    text,
+                    page,
+                    ContentType.IMAGE,
+                    {
+                        "image_uri": image.figure_path,
+                        "figure": image.figure_label,
+                        "image_sha256": image.image_sha256,
+                    },
+                    section_ref=self._section_at(page, image.caption),
+                )
+            )
         return chunks
 
     def chunk_tables(self, tables: Iterable[TableRecord]) -> list[Chunk]:

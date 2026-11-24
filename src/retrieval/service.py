@@ -90,6 +90,23 @@ class CrossEncoderReranker:
         return sorted(chunks, key=lambda c: c.final_score, reverse=True)
 
 
+def with_figure_slot(ranked: list, top_k: int, window: int) -> list:
+    """The top_k chunks, with room made for the best-ranked figure.
+
+    A figure's chunk is its caption plus OCR text, so a cross-encoder often
+    ranks it a few places below text chunks on the same topic, while the
+    figure is the only place some answers live (a survival curve's "Number
+    at risk", a forest plot's fold changes). When no figure made the top_k
+    but one ranks within `window`, it replaces the last selected chunk, so the
+    model receives the image. window <= 0 disables this.
+    """
+    selected = ranked[:top_k]
+    if window <= 0 or top_k < 2 or any(c.content_type == "image" for c in selected):
+        return selected
+    figure = next((c for c in ranked[top_k:window] if c.content_type == "image"), None)
+    return selected[:-1] + [figure] if figure is not None else selected
+
+
 class NoOpReranker:
     """Keeps fusion order. A real degraded mode, not just a test double.
 
@@ -154,7 +171,7 @@ class RetrievalService:
         # abstention silently stops running.
         reranked = getattr(self.reranker, "name", "none") != "none"
         chunks = self.reranker.rerank(query, chunks)
-        selected = chunks[:top_k]
+        selected = with_figure_slot(chunks, top_k, settings.figure_slot_window)
 
         top_score = selected[0].final_score if selected else 0.0
         if reranked and top_score < threshold:

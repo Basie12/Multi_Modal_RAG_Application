@@ -168,6 +168,9 @@ class Settings(BaseSettings):
     rrf_k: int = Field(default=60, gt=0)
     rerank_top_n: int = Field(default=50, gt=0)
     context_top_k: int = Field(default=6, gt=0)
+    figure_slot_window: int = Field(default=10, ge=0)
+    """If no figure is among the context_top_k chunks but one ranks within this
+    many, it replaces the last chunk so the model gets the image. 0 disables."""
     abstain_threshold: float = Field(default=0.60, ge=0, le=1)
     """Refuse without calling the LLM when the top rerank score is below this.
 

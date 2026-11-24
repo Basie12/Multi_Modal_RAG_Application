@@ -20,11 +20,15 @@ import pymupdf as fitz
 
 from config.settings import settings
 from logger.custom_logger import CustomLogger
-from src.core.models import ImageRecord
+from src.core.models import BBox, ImageRecord
+from src.parsing.figures import find_caption, render_figure
 from src.parsing.ocr import OcrRunner
 from src.parsing.page_text import page_scan_coverage
 
 logger = CustomLogger().get_logger(__name__)
+
+MIN_FIGURE_AREA = 0.08
+"""Share of the page a figure must cover; smaller images are icons or drawings."""
 
 
 class ImageExtractor:
@@ -37,6 +41,7 @@ class ImageExtractor:
         min_pixels: Optional[int] = None,
         max_aspect_ratio: Optional[float] = None,
         scan_coverage: Optional[float] = None,
+        render_scale: Optional[float] = None,
     ):
         self.image_dir = Path(image_dir)
         self.scan_coverage = (
@@ -52,6 +57,7 @@ class ImageExtractor:
             else settings.max_image_aspect_ratio
         )
 
+        self.render_scale = render_scale or settings.render_scale
         self._by_hash: dict[str, ImageRecord] = {}
         self.filtered_count = 0
         self.duplicate_count = 0
@@ -139,10 +145,42 @@ class ImageExtractor:
                 ),
             )
 
+            if not is_page_scan:
+                self._attach_figure(record, pdf, page_index, xref)
+
             self._by_hash[digest] = record
             new_records.append(record)
 
         return new_records
+
+    def _attach_figure(
+        self, record: ImageRecord, pdf: fitz.Document, page_index: int, xref: int
+    ) -> None:
+        """If the document numbers this image as a figure, record its caption
+        and render the figure region for the model."""
+        page = pdf[page_index]
+        rects = page.get_image_rects(xref)
+        if not rects:
+            return
+        rect = rects[0]
+        record.bbox = BBox(x0=rect.x0, y0=rect.y0, x1=rect.x1, y1=rect.y1)
+        if rect.get_area() < MIN_FIGURE_AREA * page.rect.get_area():
+            return                       # icons and small drawings, not figures
+
+        caption = find_caption(pdf, page_index, rect)
+        if caption is None:
+            return                       # structures, carton art, IFU drawings
+
+        path = self.image_dir / f"figure_{record.image_sha256[:16]}.png"
+        try:
+            render_figure(page, rect, path, self.render_scale, xref=xref)
+        except Exception as exc:
+            logger.warning("figure_render_failed", page_number=page_index + 1, error=str(exc))
+            return
+        record.caption = caption.text
+        record.figure_label = caption.label
+        record.figure_continued = caption.continued
+        record.figure_path = str(path)
 
     # ------------------------------------------------------------
     # Results
