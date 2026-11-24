@@ -57,7 +57,7 @@ The demo corpus is two recent public NASA–SpaceX Space Act Agreements (2022 an
 | API | **Working** | Upload, presigned commit, job status, chat, streamed chat, search-only, health |
 | Containers | **Working** | Compose: api, worker, redis, qdrant, minio (+ bucket init), postgres |
 | Evaluation harness | **Working** | 60-question golden set, retrieval metrics, config A/B, CLI |
-| Tests + CI | **Working** | 115 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 131 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified — see [Known issues](#known-issues) |
 | Abstention | **Calibrated** | Threshold measured on all 60 questions (0.60); catches off-topic questions only — see [Abstention](#abstention) |
 | Eval regression gate | Not built | CI runs tests, not the eval; see [Roadmap](#roadmap) |
@@ -112,7 +112,7 @@ with a job id; everything expensive happens in the worker.
 |---|---|---|
 | Page text | `src/parsing/page_text.py` | PyMuPDF text layer per page; renders a page only when OCR will run |
 | OCR gate | `src/parsing/ocr.py` | Tesseract runs when a page has < `OCR_MIN_CHARS` characters and no real words (a short layer with words, such as a figure caption, is kept), **or** is a scan (one image covers ≥ `OCR_SCAN_COVERAGE` of it). On a scan with a text layer, the better of the two readings by `text_quality` is kept. A page always has exactly one text source. |
-| Images | `src/parsing/images.py` | Embedded images, deduplicated by content hash, tiny/thin ones filtered, full-page scans flagged `is_page_scan` and not OCR'd twice |
+| Images and figures | `src/parsing/images.py`, `src/parsing/figures.py` | Embedded images, deduplicated by content hash, tiny/thin ones filtered, full-page scans flagged `is_page_scan` and not OCR'd twice. Images the document numbers ("Figure N:") get their printed caption and a rendering of the figure, and become **image chunks** (caption + OCR text for retrieval, `image_uri` for the model); structures, carton art and drawings without a caption do not |
 | Tables | `src/parsing/tables.py` | pdfplumber; markdown + CSV per table; row 0 is promoted to column names only when it looks like labels |
 | Chunking | `src/parsing/chunker.py`, `src/parsing/outline.py` | Splits on section headings — from the document's own contents list when it has one (FDA labels), otherwise a clause pattern (`ARTICLE 4`, `7.3`, `12.`) — packs to `CHUNK_SIZE_TOKENS` with overlap, and labels every chunk with the section it belongs to (carried across chunk and page breaks) in a contextual prefix: document title, page, section |
 | Embedding | `src/ingestion/embedder.py` | fastembed: dense (`bge-small-en-v1.5`, 384-dim) + sparse (BM25); cached by chunk content hash |
@@ -131,9 +131,9 @@ with a job id; everything expensive happens in the worker.
 3. **Abstain?** If the top rerank score is below `ABSTAIN_THRESHOLD` (0.60,
    calibrated — see [Abstention](#abstention)), refuse without calling the model.
 4. **Build context** (`src/generation/context_builder.py`): the top
-   `CONTEXT_TOP_K` (6) chunks become numbered sources `[1]…[n]`; table chunks are
-   hydrated to the full table; image chunks (and scanned pages) carry the image
-   itself.
+   `CONTEXT_TOP_K` (6) chunks become numbered sources `[1]…[n]`, with a slot made
+   for a figure ranked just below the cut (`FIGURE_SLOT_WINDOW`); table chunks are
+   hydrated to the full table; figure chunks carry the rendered figure itself.
 5. **Generate** (`src/generation/service.py`) with a system prompt that requires
    a citation on every factual claim and a refusal when the sources are silent.
 6. **Verify** (`src/generation/citations.py`): every `[n]` must point at a source
@@ -524,6 +524,7 @@ validated at import). Run `python config/settings.py` to print what resolved.
 | `DENSE_TOP_K` / `SPARSE_TOP_K` / `RRF_K` | `100` / `100` / `60` | Candidate lists and fusion constant |
 | `RERANK_TOP_N` | `50` | Candidates the cross-encoder reorders; the main latency knob |
 | `CONTEXT_TOP_K` | `6` | Sources passed to the model |
+| `FIGURE_SLOT_WINDOW` | `10` | If no figure is among the `CONTEXT_TOP_K` sources but one ranks within this many, it replaces the last source so the model gets the image. `0` disables |
 | `ABSTAIN_THRESHOLD` | `0.60` | Refuse below this top rerank score. Calibrated with `evaluation.runner calibrate`; recalibrate when the corpus or reranker changes |
 | `LLM_PROVIDER` | auto | `bedrock` / `anthropic` / `openai`; auto-detect, else offline echo stub |
 | `BEDROCK_MODEL_ID` | `global.anthropic.claude-sonnet-4-6` | Bedrock inference profile |
@@ -541,7 +542,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                                     # 115 tests, ~1 s, no Tesseract, server or network needed
+pytest -q                                                     # 131 tests, ~1 s, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82                 # the same lint CI runs
 ```
 
@@ -553,6 +554,7 @@ ruff check . --isolated --select E9,F63,F7,F82                 # the same lint C
 | `tests/test_tables.py` | Header promotion vs headerless tables |
 | `tests/test_tenant_isolation.py` | Two tenants ingesting the same contract (same `document_id` and `version_id`): both keep their chunks, dense and hybrid search return only the caller's tenant, version flips stay in their tenant, point ids differ across tenants and workspaces, a missing tenant raises. Runs on an in-memory Qdrant |
 | `tests/test_calibration.py` | Threshold selection rule, sweep and AUC on synthetic scores |
+| `tests/test_figures.py` | Figure captions (above, previous page, a neighbour's caption below, continued, none), region vs whole-bitmap rendering, image chunks (caption, OCR, `image_uri`, section), figure slot |
 | `tests/test_generation.py` | Citations cover only sources sent to the model: when the context budget drops a source, its marker is invalid, it is not listed under the answer (cited, uncited or failed generation), and the drop is reported as degraded |
 | `tests/test_ingestion.py` | Dedupe by file content: identical bytes skipped before parsing (also under a new name); an amended file under the same name re-indexed and its old chunks removed; legacy chunks without a hash replaced; dedupe and cleanup stay inside their tenant and workspace. Fake parser and embedder, in-memory Qdrant |
 
@@ -676,6 +678,30 @@ their caption and OCR text, but the image bytes go to the multimodal model at
 answer time. The Bedrock Converse API takes raw bytes, not the base64 the
 Anthropic Messages API expects.
 
+**A figure is what the document numbers.** In FDA labels, Kaplan-Meier curves
+and drug-interaction forest plots hold results the text does not repeat (a
+curve's "Number at risk" row, a forest plot's fold changes), while chemical
+structures, carton art and Instructions-for-Use drawings have no "Figure N:"
+caption. So only captioned images become image chunks: Keytruda 52/52 numbered
+figures, Xarelto 12/12, Eliquis 5/5, nothing else. A caption is looked for above
+the figure, then at the bottom of the previous page (figures pushed over a page
+break), and only then below it: checking "below" first gave 10 of Keytruda's 52
+figures their neighbour's caption. The figure is rendered from the page region
+(keeping axis text drawn on top), or from the whole bitmap when one image is
+placed across a page break (Xarelto Figure 3). The chunk's text is the caption
+plus the figure's OCR text, which adds the terms people search with ("Number at
+Risk", arm names, the interacting drugs); its section is the section where the
+caption is printed.
+
+**A figure slot in the context.** A figure chunk is short and its OCR noisy, so
+the cross-encoder can rank it a few places below text chunks on the same topic
+even when only the figure holds the answer. If no figure is among the
+`CONTEXT_TOP_K` sources but one ranks within `FIGURE_SLOT_WINDOW`, it replaces
+the last source. Measured: "In KEYNOTE-B15, how many patients in the
+perioperative KEYTRUDA + EV arm were still at risk at 24 months?" ranks Figure 21
+10th; with the slot the model receives the curve and answers **325**, read from
+the figure, citing it.
+
 **Images dedupe on content hash, not xref.** The same logo has a different xref
 on every page, so xref-keyed dedupe extracts it once per page.
 
@@ -751,6 +777,20 @@ it changes the text of every page of every document and needs its own evaluation
 **Comparisons across tables are out of reach.** "Which milestone pays the most?"
 needs all ten CSP table pages at once; page-level retrieval returns some of them.
 This is `eval_009`, the only miss with reranking.
+
+**Reranker scores are squashed twice.** `CrossEncoder.predict` already returns a
+probability, and `CrossEncoderReranker` applies a second sigmoid, so every score
+lands between about 0.50 and 0.73 (an unrelated pair: 0.000016 → 0.500004). This
+is the "scores floor around 0.5" behaviour. Ranking is unaffected (both steps
+preserve order) and the 0.60 abstention threshold was calibrated on this scale, so
+results are consistent; fixing it means recalibrating, in its own change.
+
+**Figure images are local files.** `image_uri` is a path under `OUTPUT_DIR` on the
+machine that parsed the document. In one process (local runs, the notebook) the
+model gets the figure; with separate API and worker containers the API cannot
+read the worker's files, so the figure is reported unavailable (`degraded`) and
+only its caption and OCR text are used. Uploading figures to object storage
+alongside the PDF fixes that.
 
 **Hydrated tables crowd out sources.** Table chunks are retrieved by a compact
 summary but sent to the model as the full table, and the CSP milestone tables run

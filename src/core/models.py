@@ -89,7 +89,16 @@ class ImageRecord(BaseModel):
     width: int = 0
     height: int = 0
     ocr_text: str = ""
-    caption: Optional[str] = None  # populated by enrichment in Phase 6
+    caption: Optional[str] = None
+    """The printed caption ("Figure 18: Kaplan-Meier Curve for ..."), when the
+    document numbers this image as a figure. Only captioned images become
+    image chunks; see parsing.figures."""
+    figure_label: Optional[str] = None     # "Figure 18"
+    figure_path: Optional[str] = None
+    """The figure region rendered from the page (what a reader sees), sent to
+    the model as the image itself."""
+    figure_continued: bool = False         # the rest of a figure begun on the previous page
+    bbox: Optional[BBox] = None            # placement on its first page, PDF points
     pages: list[int] = Field(default_factory=list)
     occurrences: int = 1
     is_page_scan: bool = False
@@ -101,6 +110,10 @@ class ImageRecord(BaseModel):
     def is_repeated(self) -> bool:
         """Appears on multiple pages — usually letterhead or a logo."""
         return self.occurrences > 1
+
+    @property
+    def is_figure(self) -> bool:
+        return self.figure_path is not None
 
 
 class TableRecord(BaseModel):
@@ -168,6 +181,7 @@ class ParseResult(BaseModel):
             f"ocr={self.ocr_pages}/{self.page_count} ({self.ocr_rate:.0%}) "
             f"images={len(self.images)} (deduped {self.images_deduplicated}, "
             f"filtered {self.images_filtered}) "
+            f"figures={sum(i.is_figure for i in self.images)} "
             f"tables={len(self.tables)} chunks={len(self.chunks)} "
             f"in {self.parse_seconds:.1f}s"
         )

@@ -169,6 +169,7 @@ class ComplexPDFParser:
             logger.info("pdf_tables_extracted", tables=len(result.tables))
 
             result.chunks = self.chunker.chunk_pages(result.pages)
+            result.chunks += self.chunker.chunk_figures(result.images)
             result.chunks += self.chunker.chunk_tables(result.tables)
             logger.info("chunks_created", chunks=len(result.chunks))
 
