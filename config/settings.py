@@ -171,18 +171,19 @@ class Settings(BaseSettings):
     figure_slot_window: int = Field(default=10, ge=0)
     """If no figure is among the context_top_k chunks but one ranks within this
     many, it replaces the last chunk so the model gets the image. 0 disables."""
-    abstain_threshold: float = Field(default=0.39, ge=0, le=1)
+    abstain_threshold: float = Field(default=0.62, ge=0, le=1)
     """Refuse without calling the LLM when the top rerank score is below this.
 
     Rerank scores are the cross-encoder's probability (0..1). Calibrated, not
-    guessed: `python -m evaluation.runner calibrate` measures the score of
-    every golden question and suggests the highest value that never refuses an
-    answerable question whose evidence was retrieved. On the current corpus
-    (bge-reranker-v2-m3, 60 questions) that is 0.39: it catches 1 of 8
-    unanswerable questions and refuses only `eval_009`, whose evidence
-    retrieval does not find. (It was 0.60 while scores were squashed by a
-    second sigmoid; same decisions, different scale.) Recalibrate when the
-    corpus or reranker changes.
+    guessed: `python -m evaluation.runner calibrate --golden ...` measures the
+    score of every golden question and suggests the highest value that never
+    refuses an answerable question whose evidence was retrieved. On the FDA
+    label corpus (bge-reranker-v2-m3, evaluation/golden_set_labels.jsonl, 53
+    questions, AUC 0.964) that is 0.62: it catches 4 of 8 unanswerable
+    questions before the LLM (price, grapefruit, dabigatran, reversal agents)
+    and refuses no answerable one (the lowest scores 0.69). The model declines
+    most of the rest itself. The contract corpus calibrated to 0.39.
+    Recalibrate when the corpus or reranker changes.
     """
 
     # ------------------------------------------------------------
