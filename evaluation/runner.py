@@ -41,6 +41,7 @@ from evaluation.metrics import (
     GoldenItem,
     ItemResult,
     compare,
+    numeric_exactness,
     score_item,
     summarize,
 )
@@ -268,6 +269,10 @@ def run_eval(
                 result.abstained = answer.abstained
                 result.answer = answer.text
                 result.generation_ms = answer.generation_ms
+                if not answer.abstained:      # a refusal is scored as a missed answer instead
+                    result.numeric_exactness, result.missing_numbers = numeric_exactness(
+                        item.expected_numbers, answer.text
+                    )
                 if answer.citation_report:
                     result.citation_coverage = answer.citation_report.coverage
                     result.has_invalid_citation = bool(
