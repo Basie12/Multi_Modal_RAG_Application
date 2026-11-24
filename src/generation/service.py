@@ -487,10 +487,16 @@ class GenerationService:
                 "citation_markers_invalid", markers=report.hallucinated_markers
             )
 
+        # A refusal ("the label does not mention X") cites nothing and claims
+        # nothing: it is an abstention, and no source is listed under it as
+        # if it supported an answer.
+        refused = report.is_refusal and bool(text.strip())
         answer = Answer(
             question=question,
             text=text,
-            citations=report.citations or citations,
+            citations=[] if refused else (report.citations or citations),
+            abstained=refused,
+            abstain_reason="the model found no answer in the sources" if refused else None,
             model=self.provider.name,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,

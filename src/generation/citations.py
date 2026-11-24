@@ -28,6 +28,28 @@ CITATION_MARKER = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 # Sentence split that tolerates "Section 7.3.2." and "60 days."
 SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
 
+# Markdown list items ("- x", "* x", "• x", "1. x", "2) x") and emphasis.
+LIST_ITEM = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+")
+EMPHASIS = re.compile(r"\*\*|__|`")
+
+# "The label does not mention X", "the sources cover X but do not address Y":
+# a statement about the evidence, not a claim needing a source. Both a
+# not-covered verb and a word naming the evidence must appear, so "ELIQUIS
+# does not include a reversal agent" is still a claim.
+NOT_COVERED = re.compile(
+    r"\b(?:do(?:es)?|did)\s*n[o']t\s+(?:contain|mention|address|include|provide|specify|"
+    r"cover|discuss|describe|state|say|list|give)\b"
+    r"|\b(?:is|are|was|were)\s+not\s+(?:mentioned|addressed|covered|provided|specified|"
+    r"described|included|discussed|stated|listed|given)\b"
+    r"|\bno (?:information|data|mention|guidance)\b",
+    re.I,
+)
+EVIDENCE_NOUN = re.compile(
+    r"\b(?:labels?|sources?|documents?|excerpts?|context|prescribing information|"
+    r"provided (?:information|text|material))\b",
+    re.I,
+)
+
 
 class Citation(BaseModel):
     """A source the answer drew on."""
@@ -69,6 +91,11 @@ class CitationReport(BaseModel):
             return 1.0
         cited = self.total_sentences - len(self.uncited_sentences)
         return cited / self.total_sentences
+
+    @property
+    def is_refusal(self) -> bool:
+        """The model declined: no markers and no factual claim."""
+        return not self.cited_markers and self.total_sentences == 0
 
     @property
     def is_grounded(self) -> bool:
@@ -138,7 +165,62 @@ def _is_factual(sentence: str) -> bool:
         "are not present", "not specified in", "not found in",
         "does not specify", "cannot be determined",
     )
-    return not any(marker in lowered for marker in refusal_markers)
+    if any(marker in lowered for marker in refusal_markers):
+        return False
+    return not (NOT_COVERED.search(stripped) and EVIDENCE_NOUN.search(stripped))
+
+
+def _claims(answer: str) -> list[tuple[str, bool]]:
+    """The answer as (claim, covered_by_its_list) pairs.
+
+    Paragraphs are split into sentences. A markdown list, with the line
+    introducing it ("The recommended doses are:"), is one block: models
+    cite a list once, on the lead-in, on the last item or on a marker-only
+    line right after it, and that citation covers every item. Without
+    this a numbered list ("1. Melanoma ...") was split at each number and
+    every item but one counted as uncited.
+    """
+    lines = [ln for ln in EMPHASIS.sub("", answer).splitlines()]
+    blocks: list[tuple[str, list[str]]] = []        # ("list" | "text", lines)
+    for line in lines:
+        if not line.strip():
+            blocks.append(("break", []))
+            continue
+        if LIST_ITEM.match(line):
+            if blocks and blocks[-1][0] == "list":
+                blocks[-1][1].append(line)
+            else:
+                # The lead-in ("The doses are:") may sit above a blank line.
+                lead = []
+                while blocks and blocks[-1][0] == "break":
+                    blocks.pop()
+                if blocks and blocks[-1][0] == "text" and blocks[-1][1][-1].rstrip().endswith(":"):
+                    lead = [blocks[-1][1].pop()]
+                    if not blocks[-1][1]:
+                        blocks.pop()
+                blocks.append(("list", lead + [line]))
+        elif blocks and blocks[-1][0] == "list" and line.startswith((" ", "\t")):
+            blocks[-1][1][-1] += " " + line.strip()  # wrapped list item
+        elif blocks and blocks[-1][0] == "text":
+            blocks[-1][1].append(line)
+        else:
+            blocks.append(("text", [line]))
+
+    claims: list[tuple[str, bool]] = []
+    for i, (kind, block) in enumerate(blocks):
+        if kind == "list":
+            following = next((b for b in blocks[i + 1:] if b[0] != "break"), None)
+            trailing = (
+                following is not None and following[0] == "text"
+                and CITATION_MARKER.search(" ".join(following[1]))
+                and not _is_factual(CITATION_MARKER.sub("", " ".join(following[1])))
+            )
+            covered = bool(CITATION_MARKER.search("\n".join(block)) or trailing)
+            claims += [(LIST_ITEM.sub("", line).strip(), covered) for line in block]
+        elif kind == "text":
+            paragraph = " ".join(ln.strip() for ln in block)
+            claims += [(s, False) for s in SENTENCE_SPLIT.split(paragraph) if s.strip()]
+    return claims
 
 
 def verify(answer: str, citations: list[Citation]) -> CitationReport:
@@ -148,17 +230,17 @@ def verify(answer: str, citations: list[Citation]) -> CitationReport:
 
     hallucinated = [m for m in used if m not in valid]
 
-    sentences = [s for s in SENTENCE_SPLIT.split(answer.strip()) if s.strip()]
-    # A sentence carrying a citation always counts, and is never tested
-    # for refusal wording — otherwise a sentence that cites a source AND
-    # notes a gap ("... [1] — but no clause specifies X") is discarded.
+    # A claim carrying a citation (or in a cited list) always counts, and is
+    # never tested for refusal wording — otherwise a sentence that cites a
+    # source AND notes a gap ("... [1] — but no clause specifies X") is
+    # discarded.
     factual, uncited = [], []
-    for sentence in sentences:
-        if CITATION_MARKER.search(sentence):
-            factual.append(sentence)
-        elif _is_factual(sentence):
-            factual.append(sentence)
-            uncited.append(sentence)
+    for claim, covered in _claims(answer.strip()):
+        if covered or CITATION_MARKER.search(claim):
+            factual.append(claim)
+        elif _is_factual(claim):
+            factual.append(claim)
+            uncited.append(claim)
 
     return CitationReport(
         citations=[c for c in citations if c.marker in used],
