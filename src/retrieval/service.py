@@ -71,6 +71,22 @@ class Reranker(Protocol):
     def rerank(self, query: str, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]: ...
 
 
+def sigmoid(x: float) -> float:
+    """Logit -> probability, overflow-safe."""
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def _identity_activation():
+    """An activation that leaves logits untouched (torch is only needed here,
+    where the reranker, which requires it, is in use)."""
+    import torch
+
+    return torch.nn.Identity()
+
+
 class CrossEncoderReranker:
     """Scores query and chunk together, unlike independent bi-encoder vectors."""
 
@@ -84,10 +100,27 @@ class CrossEncoderReranker:
     def rerank(self, query, chunks):
         if not chunks:
             return chunks
-        scores = self._model.predict([(query, c.text) for c in chunks])
-        for chunk, score in zip(chunks, scores):
-            chunk.rerank_score = 1.0 / (1.0 + math.exp(-float(score)))
+        logits = self._logits([(query, c.text) for c in chunks])
+        for chunk, logit in zip(chunks, logits):
+            chunk.rerank_score = sigmoid(float(logit))
         return sorted(chunks, key=lambda c: c.final_score, reverse=True)
+
+    def _logits(self, pairs):
+        """Raw model outputs, whatever the library's default activation.
+
+        CrossEncoder.predict applies the model's own activation by default:
+        for bge-reranker-v2-m3 that is already a sigmoid. Applying our
+        sigmoid on top squashed every score into ~0.50-0.73 (an unrelated
+        pair: 0.000016 -> 0.500004). So the logits are requested explicitly
+        and turned into a probability exactly once, here. The keyword is
+        `activation_fn` from sentence-transformers 4 and `activation_fct`
+        before.
+        """
+        identity = _identity_activation()
+        try:
+            return self._model.predict(pairs, activation_fn=identity)
+        except TypeError:
+            return self._model.predict(pairs, activation_fct=identity)
 
 
 def with_figure_slot(ranked: list, top_k: int, window: int) -> list:
