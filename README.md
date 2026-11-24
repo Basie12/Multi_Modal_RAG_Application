@@ -55,6 +55,7 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 | Generation | **Working** | Bedrock Converse / Anthropic / OpenAI; figures sent as images; citation and refusal checks |
 | Evaluation | **Working** | 53-question verified golden set; retrieval, abstention, citation coverage, numeric exactness |
 | API, worker, storage | **Working** | FastAPI, Celery, content-addressed S3 / MinIO, Docker Compose |
+| UI | **Working** | Streamlit (`apps/ui`): questions, cited answers, sources, refusals; an HTTP client of the API |
 | Tests + CI | **Working** | 234 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Working** | Amazon Cognito JWTs verified (signature, issuer, expiry, app client); tenant from a token claim; fails closed when unconfigured |
 | Containers | **Working** | API image (4.3 GB) carries CPU torch and the reranker; models are baked in and load offline in ~4 s |
@@ -66,7 +67,7 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 
 ```
             ┌──────────┐
-            │  Client  │   curl · ask.sh · evaluation runner · notebooks
+            │  Client  │   Streamlit UI · curl · ask.sh · eval runner
             └────┬─────┘
                  │
           ┌──────▼─────────────────────────────┐
@@ -353,6 +354,27 @@ Then upload the labels:
 
 ```bash
 for f in data/fda/pdf/*.pdf; do curl -s -F "file=@$f" localhost:8000/v1/documents; echo; done
+```
+
+The UI is at `http://localhost:8501` (the `ui` service).
+
+### The UI
+
+`apps/ui/app.py` is a Streamlit page for asking questions: a question box with
+example questions, the answer with its `[n]` citations, a grounding and
+coverage line, the sources (label, page, section, figure or table) with their
+text, and a clear "No answer from the labels" when the system refuses. The
+sidebar restricts the labels searched and shows whether the API is ready and
+which reranker and model it runs.
+
+It is an HTTP client of the API and never imports `src/`. Locally it calls
+`API_URL` without a token. Behind the AWS load balancer with Cognito sign-in,
+the load balancer passes the signed-in user's access token in
+`x-amzn-oidc-accesstoken`, and the UI forwards it to the API.
+
+```bash
+uv pip install -r apps/ui/requirements.txt
+API_URL=http://localhost:8000 streamlit run apps/ui/app.py
 ```
 
 ---
@@ -707,6 +729,11 @@ back to a hash stub that makes retrieval meaningless (`/ready` reports the
 active embedder, so a deploy smoke test can catch that). The API image uses
 CPU-only torch; Fargate has no GPU.
 
+**Blocking work runs off the event loop.** Retrieval, reranking and the model
+call take seconds of CPU or network; the chat handlers run them in FastAPI's
+thread pool. Called directly from an `async` handler they froze every other
+request, `/ready` included, for the length of a question.
+
 **Celery favours correctness over throughput**: late acks with
 `task_reject_on_worker_lost`, prefetch 1, and `max_tasks_per_child=50` because
 PyMuPDF and the models leak.
@@ -731,8 +758,9 @@ counts it as a false answer.
 **Figure images are local files.** `image_uri` is a path under `OUTPUT_DIR` on
 the machine that parsed the label. In one process (local runs, notebooks) the
 model gets the figure; with separate API and worker containers the API cannot
-read it, so only the caption and OCR text are used. Uploading figures to object
-storage fixes that.
+read it, so only the caption and OCR text are used, and the UI shows a figure
+source by its caption, not its image. Uploading figures to object storage fixes
+both.
 
 **Tables reach the model as their chunks.** The context builder can replace a
 table chunk with the full table (`table_uri`), but ingestion never sets
@@ -787,13 +815,14 @@ src/
   retrieval/       service — hybrid search, RRF, rerank, section match, figure slot, abstention
   generation/      service (Bedrock / Anthropic / OpenAI / echo) · context_builder · citations
   workers/         Celery app and the ingest.document task
-  api/             main.py · deps.py (auth context) · routers/ (documents, chat)
+  api/             main.py · deps.py (Cognito auth) · routers/ (documents, chat)
   enrichment/ observability/ security/   placeholders for later phases
 evaluation/        metrics · runner (CLI) · calibration · golden_check · golden_set.jsonl · results/ (git-ignored)
 data/fda/          pdf/ (the three labels) · spl/ (their SPL XML); local Qdrant and parse output land in data/ (git-ignored)
 notebooks/         00_fda_data_discovery · 01_pipeline_walkthrough · _output/ (git-ignored)
 tests/             pytest suite
-docker/            Dockerfile.api · Dockerfile.worker · docker-compose.yml
+apps/ui/           Streamlit UI (HTTP client of the API)
+docker/            Dockerfile.api · Dockerfile.worker · Dockerfile.ui · docker-compose.yml
 .github/workflows/ ci.yml — ruff + pytest
 run_demo.py        ingest the labels locally and ask three questions
 ask.sh             CLI against the API: question in, cited answer and metrics out

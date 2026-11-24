@@ -22,4 +22,5 @@ docs/
 run_demo.py
 template.py
 apps/
+!apps/ui/
 tests/

@@ -32,7 +32,11 @@ def _chunks() -> list[RetrievedChunk]:
 
 
 class FakeRetrieval:
-    def search(self, query, ctx, top_k=None):
+    def __init__(self):
+        self.document_ids = "not called"
+
+    def search(self, query, ctx, top_k=None, document_ids=None):
+        self.document_ids = document_ids
         return RetrievalResult(query=query, chunks=_chunks(), reranked=True)
 
 
@@ -121,3 +125,12 @@ def test_sent_count_tracks_the_budget(budget, expected):
     citations = build_citations(chunks)
     context = ContextBuilder(max_text_chars=budget).build(chunks, citations)
     assert len(sent_citations(citations, context)) == expected
+
+
+def test_a_label_filter_reaches_retrieval():
+    # /v1/chat accepted document_ids but never passed them on.
+    retrieval = FakeRetrieval()
+    service = GenerationService(retrieval=retrieval, provider=FakeProvider("Fact [1]."),
+                                context_builder=ContextBuilder())
+    service.answer("question?", system_context(), document_ids=["eliquis"])
+    assert retrieval.document_ids == ["eliquis"]
