@@ -20,6 +20,9 @@ from typing import Iterable, Optional
 
 from config.settings import settings
 from src.core.models import Chunk, ContentType, PageRecord, TableRecord
+from src.parsing.outline import BOXED_WARNING, FRONT_MATTER, NAMED_SECTIONS, SectionOutline
+
+NAMED_PARTS = {FRONT_MATTER, BOXED_WARNING, *NAMED_SECTIONS.values()}
 
 # Contract section headings: "7.", "7.3", "7.3.2", "Section 7.3", "Article IV".
 #
@@ -78,13 +81,22 @@ class Chunker:
         self.overlap_tokens = int(self.chunk_size * self.overlap_ratio)
         self.doc_title = doc_title
         self._counter = 0
+        self.outline: Optional[SectionOutline] = None
+        """The document's own contents list, when it has one (FDA labels). Set by
+        chunk_pages; headings are then matched against it instead of a pattern."""
+
+    def _heading(self, line: str) -> Optional[str]:
+        """The section a line (or block) opens, or None."""
+        first = line.strip().split("\n", 1)[0]
+        if self.outline is not None:
+            return self.outline.heading(first)
+        return detect_section_ref(first)
 
     # ------------------------------------------------------------
     # Splitting
     # ------------------------------------------------------------
 
-    @staticmethod
-    def _segment(text: str) -> list[str]:
+    def _segment(self, text: str, split_on_headings: bool = True) -> list[str]:
         """Break text into blocks at blank lines AND at clause headings.
 
         Splitting on blank lines alone is not enough: PyMuPDF often returns
@@ -101,7 +113,7 @@ class Chunker:
             current: list[str] = []
             for line in lines:
                 # A numbered clause heading always opens a new block.
-                if current and SECTION_PATTERN.match(line):
+                if current and split_on_headings and self._heading(line):
                     blocks.append("\n".join(current))
                     current = []
                 current.append(line)
@@ -110,13 +122,13 @@ class Chunker:
 
         return blocks
 
-    def _split_text(self, text: str) -> list[str]:
+    def _split_text(self, text: str, split_on_headings: bool = True) -> list[str]:
         """Group blocks into chunks, preferring clause boundaries.
 
         A block that opens a new numbered section always starts a new
         chunk, so an obligation is never split across two embeddings.
         """
-        paragraphs = self._segment(text)
+        paragraphs = self._segment(text, split_on_headings)
         if not paragraphs:
             return []
 
@@ -126,12 +138,15 @@ class Chunker:
 
         for paragraph in paragraphs:
             tokens = estimate_tokens(paragraph)
-            starts_section = detect_section_ref(paragraph) is not None
+            starts_section = split_on_headings and self._heading(paragraph) is not None
 
             over_budget = current_tokens + tokens > self.chunk_size
             if current and (over_budget or (starts_section and current_tokens > 0)):
                 chunks.append("\n\n".join(current))
-                current = self._overlap_tail(current) if over_budget else []
+                # Overlap only within a section: a new section must not open with
+                # the previous section's last paragraph (that would put the
+                # heading mid-chunk and give the chunk the wrong section).
+                current = self._overlap_tail(current) if over_budget and not starts_section else []
                 current_tokens = sum(estimate_tokens(p) for p in current)
 
             # A single oversized paragraph is split on sentence boundaries.
@@ -188,7 +203,9 @@ class Chunker:
         """Prepended before embedding. Cheap, and improves clause-level recall."""
         parts = [p for p in (self.doc_title, f"p. {page_number}") if p]
         if section_ref:
-            parts.append(f"§ {section_ref}")
+            # Numbered sections read "§ 5.2"; named parts ("Highlights",
+            # "Medication Guide") read as themselves.
+            parts.append(section_ref if section_ref in NAMED_PARTS else f"§ {section_ref}")
         return " — ".join(parts)
 
     def _make_chunk(
@@ -197,8 +214,8 @@ class Chunker:
         page_number: int,
         content_type: ContentType,
         metadata: Optional[dict] = None,
+        section_ref: Optional[str] = None,
     ) -> Chunk:
-        section_ref = detect_section_ref(text)
         prefix = self._contextual_prefix(page_number, section_ref)
         body = f"{prefix}\n\n{text}" if prefix else text
 
@@ -220,7 +237,20 @@ class Chunker:
     # ------------------------------------------------------------
 
     def chunk_pages(self, pages: Iterable[PageRecord]) -> list[Chunk]:
+        """Chunk every page, labelling each chunk with the section it belongs to.
+
+        A chunk that opens with a heading takes that section; any other chunk
+        inherits the section in force, across chunk and page boundaries, so a
+        clause continued on the next page still cites its section. When the
+        document lists its own contents (FDA labels), only listed headings
+        count, and the front matter (Highlights and the contents list, which
+        repeat every heading) is labelled as such and not split on headings.
+        """
+        pages = list(pages)
+        self.outline = SectionOutline.from_pages(pages)
+
         chunks: list[Chunk] = []
+        current_section: Optional[str] = None
         for page in pages:
             text = page.effective_text  # selectable OR ocr, never both
             if not text.strip():
@@ -229,15 +259,27 @@ class Chunker:
             content_type = (
                 ContentType.PAGE_OCR if page.text_source == "ocr" else ContentType.TEXT
             )
-            for piece in self._split_text(text):
-                chunks.append(
-                    self._make_chunk(
-                        piece,
-                        page.page_number,
-                        content_type,
-                        {"ocr_applied": page.ocr_applied, "text_source": page.text_source},
+            parts = (
+                self.outline.split_page(page.page_number, text)
+                if self.outline is not None
+                else [(text, False)]
+            )
+            for part, front in parts:
+                for piece in self._split_text(part, split_on_headings=not front):
+                    if front:
+                        section = FRONT_MATTER
+                    else:
+                        section = self._heading(piece) or current_section
+                        current_section = section
+                    chunks.append(
+                        self._make_chunk(
+                            piece,
+                            page.page_number,
+                            content_type,
+                            {"ocr_applied": page.ocr_applied, "text_source": page.text_source},
+                            section_ref=section,
+                        )
                     )
-                )
         return chunks
 
     def chunk_tables(self, tables: Iterable[TableRecord]) -> list[Chunk]:
