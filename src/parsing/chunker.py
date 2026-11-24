@@ -338,7 +338,10 @@ class Chunker:
         """Summary chunk per table, plus row groups for large ones.
 
         The summary is what retrieval matches on; the row groups make
-        specific lookups land on the right rows.
+        specific lookups land on the right rows. Both carry the printed
+        caption ("Table 3: ...") and the section the table sits in, and each
+        row group cites the page its rows are printed on, so a table running
+        over a page break cites the second page for the rows found there.
         """
         chunks: list[Chunk] = []
 
@@ -348,63 +351,89 @@ class Chunker:
                 if table.headers
                 else f"{table.col_count} unlabeled columns"
             )
+            title = self._table_title(table)
+            section = self._section_at(table.page_number, table.caption)
+            meta = {
+                "table_index": table.table_index,
+                "table_label": table.table_label,
+                "pages": table.pages or [table.page_number],
+            }
             summary = (
-                f"TABLE (page {table.page_number}, #{table.table_index})\n"
+                f"{title}\n"
                 f"Columns: {header_line}\n"
-                f"Rows: {table.row_count}\n\n"
-                f"{table.markdown}"
-                if not table.is_large
-                else (
-                    f"TABLE SUMMARY (page {table.page_number}, "
-                    f"#{table.table_index})\n"
-                    f"Columns: {header_line}\n"
-                    f"Rows: {table.row_count}"
-                )
+                f"Rows: {table.row_count}"
             )
+            if not table.is_large:
+                summary += f"\n\n{table.markdown}"
 
             chunks.append(
                 self._make_chunk(
                     summary,
                     table.page_number,
                     ContentType.TABLE_SUMMARY,
-                    {
-                        "table_index": table.table_index,
-                        "row_count": table.row_count,
-                        "header_promoted": table.header_promoted,
-                    },
+                    {**meta, "row_count": table.row_count, "header_promoted": table.header_promoted},
+                    section_ref=section,
                 )
             )
 
             if table.is_large:
-                chunks.extend(self._row_groups(table))
+                chunks.extend(self._row_groups(table, title, section, meta))
 
         return chunks
 
-    def _row_groups(self, table: TableRecord, window: int = 10) -> list[Chunk]:
-        """Windows of rows with the header repeated, so lookups hit rows."""
-        body = table.raw_table[1:] if table.header_promoted else table.raw_table
-        header = table.headers or [
-            f"col_{i}" for i in range(table.col_count)
-        ]
+    @staticmethod
+    def _table_title(table: TableRecord) -> str:
+        pages = table.pages or [table.page_number]
+        where = f"page {pages[0]}" if len(pages) == 1 else f"pages {pages[0]}-{pages[-1]}"
+        if table.caption:
+            return f"TABLE ({where}): {table.caption}"
+        return f"TABLE ({where}, #{table.table_index})"
+
+    def _row_groups(
+        self,
+        table: TableRecord,
+        title: str,
+        section: Optional[str],
+        meta: dict,
+        window: int = 10,
+    ) -> list[Chunk]:
+        """Groups of rows with the header repeated, so lookups hit rows.
+
+        A group holds at most `window` rows and at most chunk_size tokens,
+        and never spans a page break, so it cites one page.
+        """
+        body = table.body
+        header = table.headers or [f"col_{i}" for i in range(table.col_count)]
+        head = [" | ".join(header), " | ".join("---" for _ in header)]
+        budget = max(self.chunk_size - estimate_tokens(title + "\n".join(head)), 1)
+
+        groups: list[tuple[int, list[str]]] = []      # (first row index, lines)
+        tokens = 0
+        for i, row in enumerate(body):
+            line = " | ".join(" ".join((c or "").split()) for c in row)
+            cost = estimate_tokens(line)
+            if groups:
+                first, lines = groups[-1]
+                same_page = table.page_of_row(i) == table.page_of_row(first)
+                if len(lines) < window and same_page and tokens + cost <= budget:
+                    lines.append(line)
+                    tokens += cost
+                    continue
+            groups.append((i, [line]))
+            tokens = cost
+
         chunks: list[Chunk] = []
-
-        for start in range(0, len(body), window):
-            rows = body[start : start + window]
-            lines = [" | ".join(header), " | ".join("---" for _ in header)]
-            lines += [" | ".join((c or "") for c in row) for row in rows]
-
+        for first, lines in groups:
+            page = table.page_of_row(first)
+            row_start, row_end = first + 1, first + len(lines)
             chunks.append(
                 self._make_chunk(
-                    f"TABLE ROWS {start + 1}-{start + len(rows)} "
-                    f"(page {table.page_number}, #{table.table_index})\n\n"
-                    + "\n".join(lines),
-                    table.page_number,
+                    f"{title} — rows {row_start}-{row_end} (page {page})\n\n"
+                    + "\n".join(head + lines),
+                    page,
                     ContentType.TABLE_ROWS,
-                    {
-                        "table_index": table.table_index,
-                        "row_start": start + 1,
-                        "row_end": start + len(rows),
-                    },
+                    {**meta, "row_start": row_start, "row_end": row_end},
+                    section_ref=section,
                 )
             )
         return chunks
