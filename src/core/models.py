@@ -128,8 +128,24 @@ class TableRecord(BaseModel):
     row_count: int = 0
     col_count: int = 0
     header_promoted: bool = False
+    header_rows: int = 0            # rows of raw_table used as the header (0, 1 or 2)
     header_warning: Optional[str] = None
+    caption: Optional[str] = None   # printed caption, e.g. "Table 3: Adverse Reactions ..."
+    table_label: Optional[str] = None  # "Table 3"
+    pages: list[int] = Field(default_factory=list)      # every page the table is printed on
+    row_pages: list[int] = Field(default_factory=list)  # page of each body row
     summary: Optional[str] = None  # populated by enrichment in Phase 6
+
+    @property
+    def body(self) -> list[list[Optional[str]]]:
+        """The data rows: raw_table without its header rows."""
+        return self.raw_table[self.header_rows:]
+
+    def page_of_row(self, index: int) -> int:
+        """Page a body row is printed on (the table's first page if unknown)."""
+        if 0 <= index < len(self.row_pages):
+            return self.row_pages[index]
+        return self.page_number
 
     @property
     def is_large(self) -> bool:
