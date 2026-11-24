@@ -41,6 +41,25 @@ NAMED_SECTIONS = {
 }
 
 FRONT_MATTER = "Highlights"
+BOXED_WARNING_PART = "BOXED WARNING"
+
+# The headings that divide the Highlights, in capitals on their own line.
+HIGHLIGHTS_HEADINGS = {
+    "RECENT MAJOR CHANGES",
+    "INDICATIONS AND USAGE",
+    "DOSAGE AND ADMINISTRATION",
+    "DOSAGE FORMS AND STRENGTHS",
+    "CONTRAINDICATIONS",
+    "WARNINGS AND PRECAUTIONS",
+    "ADVERSE REACTIONS",
+    "DRUG INTERACTIONS",
+    "USE IN SPECIFIC POPULATIONS",
+}
+
+# Highlights statements end with the sections they summarise: "(2.1)", "(1.3, 1.4, 1.5)", "(3)".
+CROSS_REF = re.compile(r"\((\d{1,2}(?:\.\d{1,2})?(?:\s*,\s*\d{1,2}(?:\.\d{1,2})?)*)\)")
+
+HIGHLIGHTS, CONTENTS, BODY = "highlights", "contents", "body"
 BOXED_WARNING = "Boxed Warning"
 PREFIX_CHARS = 18
 
@@ -57,6 +76,8 @@ class SectionOutline:
     """Section number -> normalised title as listed in the contents."""
     body_start_page: int = 1
     """First page of the full prescribing information; earlier pages are front matter."""
+    contents_page: int = 1
+    """Page where the contents list starts; the Highlights come before it."""
 
     @classmethod
     def from_pages(cls, pages: Iterable[PageRecord]) -> Optional["SectionOutline"]:
@@ -83,7 +104,7 @@ class SectionOutline:
                 titles.setdefault(number, _norm(title))
         if not titles:
             return None
-        return cls(titles=titles, body_start_page=body_page)
+        return cls(titles=titles, body_start_page=body_page, contents_page=contents_page)
 
     def heading(self, line: str) -> Optional[str]:
         """The section a line opens, or None if it is not a listed heading."""
@@ -108,16 +129,48 @@ class SectionOutline:
     def is_front_matter(self, page_number: int) -> bool:
         return page_number < self.body_start_page
 
-    def split_page(self, page_number: int, text: str) -> list[tuple[str, bool]]:
-        """A page's text as (text, is_front_matter) parts.
+    def split_page(self, page_number: int, text: str) -> list[tuple[str, str]]:
+        """A page's text as (text, part) pieces, part being HIGHLIGHTS, CONTENTS or BODY.
 
-        The contents list can run onto the top of the body's first page, above
-        the "FULL PRESCRIBING INFORMATION" line; that part is front matter too.
+        The Highlights end where "FULL PRESCRIBING INFORMATION: CONTENTS"
+        begins, and the contents list can run onto the top of the body's
+        first page, above the "FULL PRESCRIBING INFORMATION" line.
         """
-        if page_number < self.body_start_page:
-            return [(text, True)]
+        if page_number > self.body_start_page:
+            return [(text, BODY)]
+
+        pieces: list[tuple[str, str]] = []
+        rest = text
+        if page_number < self.contents_page:
+            return [(text, HIGHLIGHTS)]
+        if page_number == self.contents_page:
+            at = rest.find(CONTENTS_MARKER)
+            if at >= 0:
+                pieces.append((rest[:at], HIGHLIGHTS))
+                rest = rest[at:]
         if page_number == self.body_start_page:
-            marker = BODY_MARKER.search(text)
+            marker = BODY_MARKER.search(rest)
             if marker:
-                return [(text[: marker.start()], True), (text[marker.start():], False)]
-        return [(text, False)]
+                pieces += [(rest[: marker.start()], CONTENTS), (rest[marker.start():], BODY)]
+                return [(t, k) for t, k in pieces if t.strip()]
+        pieces.append((rest, CONTENTS))
+        return [(t, k) for t, k in pieces if t.strip()]
+
+    def cross_refs(self, text: str) -> list[str]:
+        """Listed sections a Highlights statement points to, in order, once each."""
+        refs: list[str] = []
+        for group in CROSS_REF.findall(text):
+            for number in re.split(r"\s*,\s*", group):
+                if number in self.titles and number not in refs:
+                    refs.append(number)
+        return refs
+
+
+def highlights_heading(line: str) -> Optional[str]:
+    """The Highlights part a line opens ("DOSAGE AND ADMINISTRATION"), or None."""
+    stripped = " ".join(line.split())
+    if stripped.upper() == stripped and stripped in HIGHLIGHTS_HEADINGS:
+        return stripped
+    if stripped.startswith("WARNING:") and stripped[:40].upper() == stripped[:40]:
+        return BOXED_WARNING_PART
+    return None

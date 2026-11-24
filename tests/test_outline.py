@@ -121,16 +121,18 @@ def _section_of(chunks, needle):
     return next(c.section_ref for c in chunks if needle in c.text)
 
 
-def test_front_matter_is_labelled_and_not_split(chunks):
+def test_highlights_are_labelled_and_the_contents_list_is_not_chunked(chunks):
     front = [c for c in chunks if c.page_number == 1]
     assert len(front) == 1 and front[0].section_ref == "Highlights"
+    assert "5 mg twice daily" in front[0].text
+    assert not any("FULL PRESCRIBING INFORMATION: CONTENTS" in c.text for c in chunks)
+    assert not any("14.1 Melanoma" in c.text and c.page_number == 1 for c in chunks)
 
 
-def test_contents_tail_on_body_page_is_front_matter(chunks):
+def test_contents_tail_on_body_page_is_not_chunked(chunks):
     # "Fibrillation" is the wrapped end of a contents entry, above the
     # "FULL PRESCRIBING INFORMATION" line on the body's first page.
-    stray = next(c for c in chunks if c.text.split("\n\n", 1)[1].strip() == "Fibrillation")
-    assert stray.page_number == 2 and stray.section_ref == "Highlights"
+    assert not any(c.text.split("\n\n", 1)[1].strip() == "Fibrillation" for c in chunks)
 
 
 @pytest.mark.parametrize("needle, section", [

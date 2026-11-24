@@ -77,7 +77,10 @@ class PageTextExtractor:
         page = pdf[page_index]
         page_number = page_index + 1
 
-        selectable_text = page.get_text("text").strip()
+        # sort=True: top-to-bottom, left-to-right. The content stream order is
+        # whatever the PDF producer wrote; on FDA labels it puts a list's
+        # bullets and headings before their text (Eliquis Highlights).
+        selectable_text = page.get_text("text", sort=True).strip()
         char_count = len(selectable_text)
         images = page.get_images(full=True)
 
