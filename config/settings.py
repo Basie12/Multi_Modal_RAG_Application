@@ -68,7 +68,9 @@ class Settings(BaseSettings):
 
     V1 OCRs every page unconditionally, which is roughly a 10x cost on
     digital-native PDFs. 100 chars is a reasonable floor: a page with
-    less than that is almost certainly a scan or a figure.
+    less than that is a scan, a blank page or a figure. A short layer that
+    still has real words (a figure caption) is kept rather than replaced by
+    OCR of the plot; see parsing.ocr.needs_ocr.
     Set to 0 to force OCR on every page (useful for A/B measurement).
     """
 

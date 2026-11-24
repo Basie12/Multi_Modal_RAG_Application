@@ -103,7 +103,9 @@ class PageTextExtractor:
 
         if not (needs_ocr or rescan):
             record.ocr_skipped_reason = (
-                f"selectable_text_present ({char_count} chars)"
+                f"short_text_layer_kept ({char_count} chars, has words)"
+                if self.ocr is not None and 0 < char_count < self.ocr.min_chars
+                else f"selectable_text_present ({char_count} chars)"
             )
             return record
 
