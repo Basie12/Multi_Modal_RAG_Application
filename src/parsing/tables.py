@@ -243,7 +243,8 @@ class TableExtractor:
                         logger.warning("table_extraction_failed", page_number=page_number, error=str(exc))
                         found = []
                     height = float(page.height) or 1.0
-                    captions = _caption_lines(doc[page_index]) if page_index < len(doc) else []
+                    lines = _page_lines(doc[page_index]) if page_index < len(doc) else []
+                    captions = [(r, t) for r, t in lines if TABLE_CAPTION.match(t)]
                     kept: list[_Segment] = []
                     floor = 0.0                    # bottom of the previous table on this page, in points
                     for table in found:
@@ -251,14 +252,14 @@ class TableExtractor:
                         if self._is_layout(grid):
                             continue
                         _, top, _, bottom = table.bbox
-                        above = [(top - r.y1, t) for r, t in captions if floor - 5 <= r.y1 <= top + 5]
-                        caption = min(above)[1] if above else None
+                        above = [(top - r.y1, r) for r, t in captions if floor - 5 <= r.y1 <= top + 5]
+                        caption = _caption_text(lines, min(above)[1], top) if above else None
                         if caption is None and not kept and top / height <= CONTINUES_TOP and previous_tail:
                             caption = previous_tail[-1]    # caption at the foot of the previous page
                         kept.append(_Segment(page_number, grid, top / height, bottom / height,
                                              row_pages=[page_number] * len(grid), caption=caption))
                         floor = bottom
-                    previous_tail = [t for r, t in captions if r.y0 >= floor]
+                    previous_tail = [_caption_text(lines, r, float(page.height)) for r, t in captions if r.y0 >= floor]
                     if kept:
                         kept[0].first_on_page = True
                         kept[-1].last_on_page = True
@@ -396,17 +397,32 @@ class TableExtractor:
         )
 
 
-def _caption_lines(page: fitz.Page) -> list[tuple[fitz.Rect, str]]:
-    """(line rect, caption) for each line starting "Table N:", with the rest of
-    its text block so a wrapped caption is kept whole."""
-    out = []
-    for block in page.get_text("dict")["blocks"]:
-        lines = [
-            (fitz.Rect(line["bbox"]), "".join(s["text"] for s in line["spans"]).strip())
-            for line in block.get("lines", [])
-        ]
-        for i, (rect, text) in enumerate(lines):
-            if TABLE_CAPTION.match(text):
-                rest = " ".join(t for _, t in lines[i:] if t)
-                out.append((rect, " ".join(rest.split())[:MAX_CAPTION_CHARS]))
-    return out
+def _page_lines(page: fitz.Page) -> list[tuple[fitz.Rect, str]]:
+    """Every text line on the page, top to bottom."""
+    lines = [
+        (fitz.Rect(line["bbox"]), "".join(s["text"] for s in line["spans"]).strip())
+        for block in page.get_text("dict")["blocks"]
+        for line in block.get("lines", [])
+    ]
+    return sorted((x for x in lines if x[1]), key=lambda x: (round(x[0].y0), x[0].x0))
+
+
+def _caption_text(lines: list[tuple[fitz.Rect, str]], start: fitz.Rect, until: float) -> str:
+    """The caption opening at `start`, with its wrapped lines, down to `until`
+    (the table's top edge, or the page bottom).
+
+    A wrapped caption's last line is often a separate, centred text block
+    ("... Nonvalvular Atrial Fibrillation in" / "AVERROES"); reading only the
+    first line's block cut 44 of 174 label captions short, losing the trial
+    name. Stops at the first vertical gap wider than a line, or another caption.
+    """
+    parts: list[str] = []
+    bottom = None
+    for rect, text in lines:
+        if rect.y0 < start.y0 - 1 or rect.y1 > until + 1:
+            continue
+        if bottom is not None and (rect.y0 - bottom > rect.height or TABLE_CAPTION.match(text)):
+            break
+        parts.append(text)
+        bottom = rect.y1 if bottom is None else max(bottom, rect.y1)
+    return " ".join(" ".join(parts).split())[:MAX_CAPTION_CHARS]

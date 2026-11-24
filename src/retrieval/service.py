@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from typing import Any, Optional, Protocol
 
@@ -123,6 +124,52 @@ class CrossEncoderReranker:
             return self._model.predict(pairs, activation_fct=identity)
 
 
+SECTION_MATCH_BONUS = 0.25
+
+# The fixed sections of FDA prescribing information (and its Highlights).
+# Only these are matched: a topic heading such as "1.1 Melanoma" would pull
+# every melanoma indication above the dosing answer.
+LABEL_SECTIONS = {
+    "boxed warning", "recent major changes", "indications and usage",
+    "dosage and administration", "dosage forms and strengths", "contraindications",
+    "warnings and precautions", "adverse reactions", "drug interactions",
+    "use in specific populations", "drug abuse and dependence", "overdosage",
+    "description", "clinical pharmacology", "nonclinical toxicology", "non clinical toxicology",
+    "clinical studies",
+    "how supplied storage and handling", "patient counseling information",
+}
+
+
+def _norm(text: str) -> str:
+    return " " + " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split()) + " "
+
+
+def with_section_match(query: str, ranked: list) -> list:
+    """Move up chunks from the section the question names.
+
+    Label questions are often asked by section ("What are the
+    contraindications to KEYTRUDA?"), and the cross-encoder does not know
+    that a 12-token "4 CONTRAINDICATIONS / None." answers that better than a
+    long adverse-reactions passage (0.81 vs 0.97). A chunk whose top-level
+    label section (from the label's own contents list, or its Highlights
+    part) is named in the question gets SECTION_MATCH_BONUS added for
+    ordering only; its rerank score, which abstention uses, is unchanged.
+    """
+    q = _norm(query)
+
+    def named(chunk) -> bool:
+        title = (chunk.metadata or {}).get("section_title")
+        if title not in LABEL_SECTIONS:
+            return False
+        # The exact section name: "an immune-mediated adverse reaction" in
+        # passing does not ask for the Adverse Reactions section.
+        return _norm(title) in q
+
+    if not any(named(c) for c in ranked):
+        return ranked
+    return sorted(ranked, key=lambda c: -(c.final_score + (SECTION_MATCH_BONUS if named(c) else 0.0)))
+
+
 def with_figure_slot(ranked: list, top_k: int, window: int) -> list:
     """The top_k chunks, with room made for the best-ranked figure.
 
@@ -204,9 +251,12 @@ class RetrievalService:
         # abstention silently stops running.
         reranked = getattr(self.reranker, "name", "none") != "none"
         chunks = self.reranker.rerank(query, chunks)
+        if reranked:
+            chunks = with_section_match(query, chunks)
         selected = with_figure_slot(chunks, top_k, settings.figure_slot_window)
 
-        top_score = selected[0].final_score if selected else 0.0
+        # The best evidence decides abstention, whatever the order.
+        top_score = max((c.final_score for c in selected), default=0.0)
         if reranked and top_score < threshold:
             elapsed = (time.perf_counter() - started) * 1000
             logger.info("retrieval_abstained", top_score=round(top_score, 4),

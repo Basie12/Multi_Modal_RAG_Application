@@ -21,6 +21,7 @@ from typing import Iterable, Optional
 from config.settings import settings
 from src.core.models import Chunk, ContentType, ImageRecord, PageRecord, TableRecord
 from src.parsing.outline import (
+    _norm,
     BOXED_WARNING,
     CONTENTS,
     FRONT_MATTER,
@@ -247,6 +248,12 @@ class Chunker:
         section_ref: Optional[str] = None,
     ) -> Chunk:
         prefix = self._contextual_prefix(page_number, section_ref)
+        metadata = dict(metadata or {})
+        top = (section_ref or "").split(".")[0]
+        if self.outline is not None and top in self.outline.titles:
+            # The label's own title for the top-level section ("contraindications"
+            # for § 4), so retrieval can tell when a question names it.
+            metadata.setdefault("section_title", self.outline.titles[top])
         body = f"{prefix}\n\n{text}" if prefix else text
 
         chunk = Chunk(
@@ -310,6 +317,7 @@ class Chunker:
                                 page.page_number,
                                 content_type,
                                 {**meta, "highlights_part": heading,
+                                 "section_title": _norm(heading) if heading else None,
                                  "see_sections": self.outline.cross_refs(piece)},
                                 section_ref=FRONT_MATTER,
                             )

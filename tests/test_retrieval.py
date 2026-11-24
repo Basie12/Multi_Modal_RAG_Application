@@ -71,3 +71,20 @@ def test_sigmoid_is_overflow_safe(x):
     assert 0.0 <= y <= 1.0
     if x == 0:
         assert y == 0.5
+
+
+def test_a_named_label_section_moves_up_but_a_disease_heading_does_not():
+    from src.retrieval.service import with_section_match
+
+    def chunk(cid, score, title):
+        c = RetrievedChunk(chunk_id=cid, document_id="d", page_no=1, content_type="text",
+                           text=cid, score=0.5, metadata={"section_title": title})
+        c.rerank_score = score
+        return c
+
+    ranked = [chunk("adverse", 0.97, "adverse reactions"), chunk("contra", 0.81, "contraindications")]
+    assert [c.chunk_id for c in with_section_match("What are the contraindications to KEYTRUDA?", ranked)] \
+        == ["contra", "adverse"]
+    assert ranked[1].rerank_score == 0.81                        # ordering only
+    dosing = [chunk("dose", 0.95, "dosage and administration"), chunk("trial", 0.80, "melanoma")]
+    assert [c.chunk_id for c in with_section_match("KEYTRUDA dose for melanoma?", dosing)] == ["dose", "trial"]
