@@ -13,7 +13,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM deps AS models
 ARG EMBEDDING_MODEL
-ENV HF_HOME=/models
+# fastembed caches in $TMPDIR/fastembed_cache unless told otherwise; that path
+# was not copied, so the embedder was downloaded again at every start.
+ENV HF_HOME=/models FASTEMBED_CACHE_PATH=/models/fastembed
 RUN mkdir -p /models && python -c "\
 from fastembed import TextEmbedding, SparseTextEmbedding; \
 TextEmbedding(model_name='${EMBEDDING_MODEL}'); \
@@ -23,7 +25,8 @@ FROM python:${PYTHON_VERSION}-slim AS runtime
 ARG EMBEDDING_MODEL
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     VIRTUAL_ENV=/opt/venv PATH="/opt/venv/bin:$PATH" \
-    HF_HOME=/models EMBEDDING_MODEL=${EMBEDDING_MODEL} \
+    HF_HOME=/models FASTEMBED_CACHE_PATH=/models/fastembed EMBEDDING_MODEL=${EMBEDDING_MODEL} \
+    HF_HUB_OFFLINE=1 \
     TESSERACT_CMD=/usr/bin/tesseract OMP_THREAD_LIMIT=1 PYTHONPATH=/app
 # pytesseract is only a wrapper; the engine is a system package.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -32,14 +35,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd --system --gid 1001 app \
     && useradd --system --uid 1001 --gid app --create-home app
 COPY --from=deps   /opt/venv /opt/venv
-COPY --from=models /models   /models
+COPY --from=models --chown=app:app /models /models
 WORKDIR /app
 COPY --chown=app:app config/ ./config/
 COPY --chown=app:app src/ ./src/
 COPY --chown=app:app logger/ ./logger/
 COPY --chown=app:app exception/ ./exception/
 COPY --chown=app:app prompt_library/ ./prompt_library/
-RUN mkdir -p /tmp/work && chown -R app:app /tmp/work /models
+RUN mkdir -p /tmp/work && chown -R app:app /tmp/work
 USER app
 RUN tesseract --version
 CMD ["celery","-A","src.workers.app","worker","--loglevel=info","--concurrency=2","-Q","parse.cpu,embed.batch,index.write"]

@@ -57,7 +57,7 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 | API, worker, storage | **Working** | FastAPI, Celery, content-addressed S3 / MinIO, Docker Compose |
 | Tests + CI | **Working** | 217 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Placeholder** | Locally no token is needed; elsewhere any bearer token is accepted unverified |
-| Reranker in Docker | Missing | The images do not install `sentence-transformers` — see [Known issues](#known-issues) |
+| Containers | **Working** | API image (4.3 GB) carries CPU torch and the reranker; models are baked in and load offline in ~4 s |
 | Eval regression gate | Not built | CI runs tests, not the eval — see [Roadmap](#roadmap) |
 
 ---
@@ -688,6 +688,16 @@ chunking changes; each relevant page is credited once (crediting it per chunk
 produced nDCG above 1.0). RAGAS was evaluated and declined: LLM-as-judge metrics
 are slow, costly and nondeterministic, poor properties for a build gate.
 
+**Models are baked into the images.** Fargate storage is ephemeral, so the
+embedder, BM25 and the reranker (~2.3 GB) are downloaded at build time into
+`/models` (`HF_HOME`, `FASTEMBED_CACHE_PATH`) and loaded with
+`HF_HUB_OFFLINE=1`: a task starts in seconds and needs no route to Hugging Face.
+fastembed's default cache is under `/tmp`, which the build did not copy, so the
+embedder used to be downloaded at every start — and without a network it falls
+back to a hash stub that makes retrieval meaningless (`/ready` reports the
+active embedder, so a deploy smoke test can catch that). The API image uses
+CPU-only torch; Fargate has no GPU.
+
 **Celery favours correctness over throughput**: late acks with
 `task_reject_on_worker_lost`, prefetch 1, and `max_tasks_per_child=50` because
 PyMuPDF and the models leak.
@@ -708,11 +718,6 @@ be scored as an answer.
 quotes the relevant label passages with citations. Whether that is acceptable
 or should be a plain refusal is a product decision; the golden set currently
 counts it as a false answer.
-
-**The Docker images run without reranking.** Neither Dockerfile installs
-`sentence-transformers`, so the stack serves fused order (the "Hybrid" row in
-[Results](#results)) and never abstains. Adding it pulls torch (~2 GB) into the
-image.
 
 **Authentication is a placeholder.** Outside `ENVIRONMENT=local`, any bearer
 token is accepted unverified and mapped to the default tenant.
