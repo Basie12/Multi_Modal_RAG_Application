@@ -27,6 +27,17 @@ variable "github_repo" {
   default     = "Basie12/Multimodel_RAG_Application"
 }
 
+variable "github_oidc_sub_prefix" {
+  description = <<-EOT
+    The OIDC subject prefix GitHub puts in this repository's tokens. Repositories
+    using immutable subjects send owner and repository IDs:
+    `gh api repos/OWNER/REPO/actions/oidc/customization/sub` shows it as
+    sub_claim_prefix. Empty = the classic "repo:OWNER/REPO" form only.
+  EOT
+  type        = string
+  default     = "repo:Basie12@52757110/Multimodel_RAG_Application@1345620787"
+}
+
 variable "create_github_oidc_provider" {
   description = "An AWS account has one GitHub OIDC provider; set true only if it does not exist yet."
   type        = bool
