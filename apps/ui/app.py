@@ -11,6 +11,7 @@ which verifies it.
 
 from __future__ import annotations
 
+import base64
 import os
 import time
 
@@ -139,6 +140,8 @@ def render(result: dict) -> None:
                 st.markdown(source_line(c))
                 # The chunk's first line repeats "label — p. N — § X"; the line above says it.
                 st.caption(c["snippet"].split("\n\n", 1)[-1])
+                if c.get("image_b64"):
+                    st.image(base64.b64decode(c["image_b64"]))
 
 
 # ------------------------------------------------------------

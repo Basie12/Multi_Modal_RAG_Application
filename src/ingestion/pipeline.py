@@ -17,6 +17,7 @@ not a full re-parse.
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 import uuid
 from enum import Enum
@@ -113,10 +114,18 @@ class IngestionPipeline:
         repository: Optional[QdrantRepository] = None,
         embedder: Optional[CachedEmbedder] = None,
         offline: bool = False,
+        figure_store=None,
     ):
         self.embedder = embedder or build_embedder(offline=offline)
         self.repository = repository or QdrantRepository()
         self._collection_ready = False
+        # With object storage configured (the compose stacks set S3_BUCKET),
+        # figure images go there: the API that answers and the worker that
+        # parses do not share a disk. Without it, chunks keep local paths.
+        if figure_store is None and os.getenv("S3_BUCKET"):
+            from src.repositories.object_store import get_object_store
+            figure_store = get_object_store()
+        self.figure_store = figure_store
 
     def _ensure_collection(self) -> None:
         if not self._collection_ready:
@@ -193,6 +202,8 @@ class IngestionPipeline:
                     job_id, ctx, JobState.FAILED, "no chunks produced", started
                 )
 
+            self._publish_figures(parse_result.chunks, ctx)
+
             # --- Embed ---
             logger.info(
                 "ingestion_stage",
@@ -262,6 +273,29 @@ class IngestionPipeline:
     # Helpers
     # ------------------------------------------------------------
 
+    def _publish_figures(self, chunks, ctx: IngestContext) -> None:
+        """Upload each figure image and point its chunk at the s3:// copy.
+        A failed upload leaves the local path: the figure's caption is still
+        indexed, only the image is unavailable to the API."""
+        if self.figure_store is None:
+            return
+        uploaded = 0
+        for chunk in chunks:
+            path = chunk.metadata.get("image_uri")
+            if chunk.content_type != "image" or not path or str(path).startswith("s3://"):
+                continue
+            key = self.figure_store.artifact_key(
+                ctx.tenant_id, ctx.version_id, f"figures/{Path(path).name}"
+            )
+            try:
+                chunk.metadata["image_uri"] = self.figure_store.put_file_at(
+                    path, key, "image/png"
+                )
+                uploaded += 1
+            except Exception as exc:
+                logger.warning("figure_upload_failed", path=str(path), error=str(exc))
+        logger.info("figures_published", figures=uploaded)
+
     def _already_indexed(self, ctx: IngestContext, content_sha256: str) -> Optional[str]:
         """document_id already holding a file with these exact bytes, or None.
 
@@ -299,9 +333,10 @@ class IngestionPipeline:
     # ------------------------------------------------------------
 
     def ingest_directory(
-        self, directory: str | Path, pattern: str = "*.pdf"
+        self, directory: str | Path, pattern: str = "*.pdf", skip_if_indexed: bool = True
     ) -> list[IngestionResult]:
-        """Ingest every matching file. One failure does not stop the rest."""
+        """Ingest every matching file. One failure does not stop the rest.
+        skip_if_indexed=False re-parses unchanged files (after a parser change)."""
         paths = sorted(Path(directory).glob(pattern))
         logger.info("batch_ingestion_started", files=len(paths))
 
@@ -313,6 +348,7 @@ class IngestionPipeline:
                     ctx=single_tenant(
                         document_id=path.stem, version_id=f"{path.stem}_v1"
                     ),
+                    skip_if_indexed=skip_if_indexed,
                 )
             )
 

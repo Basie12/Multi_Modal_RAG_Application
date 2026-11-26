@@ -23,6 +23,7 @@ from typing import Any, Optional
 from config.settings import settings
 from logger.custom_logger import CustomLogger
 from src.generation.citations import Citation
+from src.repositories.object_store import read_artifact
 from src.retrieval.service import RetrievedChunk
 
 logger = CustomLogger().get_logger(__name__)
@@ -170,28 +171,26 @@ class ContextBuilder:
 
     @staticmethod
     def _load_image(uri: str, marker: int) -> Optional[ContextBlock]:
-        """Read image bytes as base64 for the model message."""
+        """Read image bytes (S3 or a local path) as base64 for the model message."""
         try:
-            path = Path(uri)
-            if not path.exists():
-                logger.warning("image_missing", image_uri=uri)
-                return None
-
-            size = path.stat().st_size
-            if size > MAX_IMAGE_BYTES:
-                logger.warning("image_too_large", image_uri=uri, bytes=size)
-                return None
-
-            media_type = mimetypes.guess_type(uri)[0] or "image/png"
-            return ContextBlock(
-                "image",
-                media_type=media_type,
-                data=base64.b64encode(path.read_bytes()).decode("ascii"),
-                marker=marker,
-            )
+            data = read_artifact(uri)
+        except FileNotFoundError:
+            logger.warning("image_missing", image_uri=uri)
+            return None
         except Exception as exc:
             logger.warning("image_load_failed", image_uri=uri, error=str(exc))
             return None
+
+        if len(data) > MAX_IMAGE_BYTES:
+            logger.warning("image_too_large", image_uri=uri, bytes=len(data))
+            return None
+
+        return ContextBlock(
+            "image",
+            media_type=mimetypes.guess_type(uri)[0] or "image/png",
+            data=base64.b64encode(data).decode("ascii"),
+            marker=marker,
+        )
 
 
 # ------------------------------------------------------------

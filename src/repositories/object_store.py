@@ -241,6 +241,16 @@ class ObjectStore:
                 handle, tenant_id, suffix=path.suffix or ".pdf", content_type=content_type
             )
 
+    def put_file_at(self, path: str | Path, key: str, content_type: str) -> str:
+        """Upload a file to a known key (a derived artifact); returns its s3:// URI."""
+        self._client.upload_file(
+            str(path), self.bucket, key, ExtraArgs={"ContentType": content_type}
+        )
+        return f"s3://{self.bucket}/{key}"
+
+    def get_bytes(self, key: str) -> bytes:
+        return self._client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+
     # ------------------------------------------------------------
     # Presigned access
     # ------------------------------------------------------------
@@ -356,3 +366,15 @@ def get_object_store() -> ObjectStore:
     if _store is None:
         _store = ObjectStore()
     return _store
+
+
+def read_artifact(uri: str) -> bytes:
+    """Bytes of a derived artifact: an s3:// URI (the worker uploaded it) or a
+    local path (a run without object storage, e.g. the eval)."""
+    if uri.startswith("s3://"):
+        bucket, key = ObjectStore.parse_uri(uri)
+        store = get_object_store()
+        if bucket != store.bucket:
+            raise ValueError(f"artifact outside the configured bucket: {uri}")
+        return store.get_bytes(key)
+    return Path(uri).read_bytes()
