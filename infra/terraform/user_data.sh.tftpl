@@ -1,0 +1,77 @@
+#!/bin/bash
+# First boot: Docker, the compose file, its .env and the deploy/ingest/smoke
+# scripts GitHub Actions runs over SSM. Containers start on the first deploy,
+# once images exist in ECR.
+set -euxo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL https://github.com/docker/compose/releases/download/v2.32.4/docker-compose-linux-x86_64 \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose
+chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+mkdir -p /opt/rag/corpus
+cat > /opt/rag/docker-compose.yml <<'COMPOSE'
+${compose_file}
+COMPOSE
+
+cat > /opt/rag/.env <<'ENV'
+REGISTRY=${account_id}.dkr.ecr.${region}.amazonaws.com
+PROJECT=${project}
+IMAGE_TAG=latest
+AWS_REGION=${region}
+LOG_GROUP=${log_group}
+S3_BUCKET=${bucket}
+BEDROCK_MODEL_ID=${bedrock_model}
+COGNITO_USER_POOL_ID=${user_pool_id}
+COGNITO_APP_CLIENT_ID=${app_client_id}
+ENV
+
+# deploy.sh <image tag>: pull that tag from ECR and restart the stack.
+cat > /opt/rag/deploy.sh <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+cd /opt/rag
+tag="$${1:-latest}"
+sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=$tag/" .env
+aws ecr get-login-password --region ${region} \
+  | docker login --username AWS --password-stdin ${account_id}.dkr.ecr.${region}.amazonaws.com
+docker compose pull --quiet
+docker compose up -d --remove-orphans
+# Free the disk from images older than a day (each API image is ~4 GB).
+docker image prune --all --force --filter "until=24h" >/dev/null
+echo "deployed $tag"
+SCRIPT
+
+# ingest.sh: index the label PDFs uploaded to s3://bucket/corpus/. Re-running
+# is cheap: an unchanged file is deduplicated before parsing.
+cat > /opt/rag/ingest.sh <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+cd /opt/rag
+aws s3 sync s3://${bucket}/corpus/ /opt/rag/corpus/ --only-show-errors
+docker compose exec -T worker python -c "
+from src.ingestion import IngestionPipeline
+for r in IngestionPipeline().ingest_directory('/corpus'):
+    print(r.summary())
+"
+SCRIPT
+
+# smoke.sh: the API is up with its real models (not the hash stub, not without the reranker).
+cat > /opt/rag/smoke.sh <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+ready=""
+for i in $(seq 1 60); do
+  ready=$(curl -fsS localhost:8000/ready || true)
+  case "$ready" in *'"status":"ready"'*) break;; esac
+  sleep 5
+done
+echo "$ready"
+case "$ready" in *'"status":"ready"'*) ;; *) echo "API not ready"; exit 1;; esac
+case "$ready" in *hash-stub*|*'"reranker":"none"'*) echo "API is running without its models"; exit 1;; esac
+curl -fsS localhost:8501/_stcore/health >/dev/null && echo "ui ok"
+SCRIPT
+
+chmod +x /opt/rag/deploy.sh /opt/rag/ingest.sh /opt/rag/smoke.sh
