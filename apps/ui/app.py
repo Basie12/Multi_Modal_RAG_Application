@@ -1,10 +1,10 @@
 """FDA label Q&A — the Streamlit front end.
 
 An HTTP client of the API only: it never imports src/. Locally it calls
-API_URL with no token (the API runs as the default tenant). Behind the AWS
-load balancer with Cognito sign-in, the load balancer passes the signed-in
-user's access token in `x-amzn-oidc-accesstoken`; the UI forwards it to the
-API, which verifies it.
+API_URL with no token (the API runs as the default tenant). With
+COGNITO_REGION and COGNITO_APP_CLIENT_ID set (the AWS deployment), it signs
+the user in with Amazon Cognito first and sends the ID token to the API,
+which verifies it.
 
     streamlit run apps/ui/app.py
 """
@@ -17,9 +17,13 @@ import time
 import requests
 import streamlit as st
 
+from cognito import AuthError, CognitoClient, NewPasswordRequired, Tokens
+
 API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
 LABELS = [x.strip() for x in os.getenv("UI_LABELS", "keytruda,eliquis,xarelto").split(",") if x.strip()]
 TIMEOUT = float(os.getenv("UI_TIMEOUT_SECONDS", "120"))
+COGNITO = (CognitoClient(os.environ["COGNITO_REGION"], os.environ["COGNITO_APP_CLIENT_ID"])
+           if os.getenv("COGNITO_REGION") and os.getenv("COGNITO_APP_CLIENT_ID") else None)
 EXAMPLES = [
     "When should the ELIQUIS dose for nonvalvular atrial fibrillation be reduced?",
     "In ROCKET AF, what was the major bleeding hazard ratio for XARELTO versus warfarin?",
@@ -35,13 +39,46 @@ st.set_page_config(page_title="FDA label Q&A", page_icon="💊", layout="wide")
 # ------------------------------------------------------------
 
 def _headers() -> dict[str, str]:
-    token = None
-    try:
-        token = st.context.headers.get("x-amzn-oidc-accesstoken")
-    except Exception:
-        pass
-    token = token or os.getenv("API_TOKEN")
+    tokens: Tokens | None = st.session_state.get("tokens")
+    if tokens is not None:
+        if tokens.expired:
+            tokens = st.session_state.tokens = COGNITO.refresh(tokens)
+        return {"Authorization": f"Bearer {tokens.id_token}"}
+    token = os.getenv("API_TOKEN")
     return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def sign_in_page() -> None:
+    """Cognito sign-in, and the new-password step of a first sign-in."""
+    st.title("FDA prescribing information Q&A")
+    challenge = st.session_state.get("challenge")
+    with st.form("sign_in"):
+        if isinstance(challenge, NewPasswordRequired):
+            st.subheader("Choose a new password")
+            st.caption(f"First sign-in for {challenge.username}: replace the temporary password.")
+            new_password = st.text_input("New password", type="password")
+            submitted = st.form_submit_button("Set password and sign in")
+        else:
+            st.subheader("Sign in")
+            username = st.text_input("Username or email")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in")
+    if not submitted:
+        return
+    try:
+        if isinstance(challenge, NewPasswordRequired):
+            result = COGNITO.set_new_password(challenge, new_password)
+        else:
+            result = COGNITO.sign_in(username.strip(), password)
+    except AuthError as exc:
+        st.error(str(exc))
+        return
+    if isinstance(result, NewPasswordRequired):
+        st.session_state.challenge = result
+    else:
+        st.session_state.tokens, st.session_state.challenge = result, None
+        st.session_state.user = (challenge.username if challenge else username.strip())
+    st.rerun()
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -108,6 +145,10 @@ def render(result: dict) -> None:
 # Page
 # ------------------------------------------------------------
 
+if COGNITO is not None and st.session_state.get("tokens") is None:
+    sign_in_page()
+    st.stop()
+
 with st.sidebar:
     st.header("Settings")
     labels = st.multiselect("Labels", LABELS, default=LABELS, format_func=str.capitalize)
@@ -125,6 +166,12 @@ with st.sidebar:
         st.error(f"API {status.get('status')}: {status.get('detail', '')}", icon="🔴")
     if st.button("Clear conversation"):
         st.session_state.history = []
+    if st.session_state.get("tokens") is not None:
+        st.caption(f"Signed in as {st.session_state.get('user', '')}")
+        if st.button("Sign out"):
+            for key in ("tokens", "user", "history"):
+                st.session_state.pop(key, None)
+            st.rerun()
 
 st.title("FDA prescribing information Q&A")
 st.caption("Answers come only from the FDA labels below, with a citation for every claim. "
@@ -154,7 +201,8 @@ if question:
         try:
             with st.spinner("Searching the labels and writing a cited answer…"):
                 result = ask(question, labels, top_k)
-        except PermissionError as exc:
+        except (PermissionError, AuthError) as exc:
+            st.session_state.pop("tokens", None)
             st.error(f"Not authorized: {exc}. Sign in again.")
         except requests.RequestException as exc:
             st.error(f"The API did not answer ({exc}).")
