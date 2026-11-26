@@ -68,8 +68,8 @@ resource "aws_cognito_user" "ui" {
   temporary_password = random_password.ui_user[each.value].result
   message_action     = "SUPPRESS" # no invitation email; the password is a Terraform output
   attributes = {
-    email              = each.value
-    email_verified     = "true"
-    "custom:tenant_id" = "t_default"
+    email          = each.value
+    email_verified = "true"
+    tenant_id      = "t_default" # the provider adds the "custom:" prefix
   }
 }
