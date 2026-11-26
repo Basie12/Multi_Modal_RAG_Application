@@ -26,6 +26,7 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 - [Corpus](#corpus)
 - [Results](#results)
 - [Quickstart](#quickstart)
+- [Deploying to AWS](#deploying-to-aws)
 - [Using the API](#using-the-api)
 - [Notebooks](#notebooks)
 - [Evaluation](#evaluation)
@@ -386,6 +387,31 @@ API_URL=http://localhost:8000 streamlit run apps/ui/app.py
 ```
 
 ---
+
+## Deploying to AWS
+
+A low-cost, end-to-end deployment for demos: one EC2 instance runs the compose
+stack from ECR images, created and destroyed with Terraform
+(`infra/terraform/`), deployed by GitHub Actions.
+
+```
+pull request ─► CI: lint, tests, eval gate
+merge to main ─► CI ─► Deploy: build 3 images ─► ECR ─► SSM on the instance:
+                       deploy.sh <sha> ─► smoke.sh (real models loaded?) ─► ingest.sh
+```
+
+- **Runtime:** EC2 `t3.large` in the default VPC; only the UI port, only from
+  your IP; no SSH (SSM). The instance role reaches Bedrock, the documents
+  bucket, ECR and CloudWatch; no keys on the instance.
+- **Sign-in:** Amazon Cognito; the UI signs users in and the API verifies their
+  ID token.
+- **Operations:** container logs in CloudWatch (7 days), alarms on application
+  errors and instance health, and a monthly budget alert.
+- **Cost:** ~$0.08 per running hour plus ~$4 a month for disk and images;
+  Bedrock ~$0.01 per question. Stop the instance between demos, or
+  `terraform destroy`.
+
+Steps, costs and notes: [`infra/terraform/README.md`](infra/terraform/README.md).
 
 ## Using the API
 
@@ -844,7 +870,8 @@ data/fda/          pdf/ (the three labels) · spl/ (their SPL XML); local Qdrant
 notebooks/         00_fda_data_discovery · 01_pipeline_walkthrough · _output/ (git-ignored)
 tests/             pytest suite
 apps/ui/           Streamlit UI (HTTP client of the API)
-docker/            Dockerfile.api · Dockerfile.worker · Dockerfile.ui · docker-compose.yml
+docker/            Dockerfile.api · Dockerfile.worker · Dockerfile.ui · docker-compose.yml (local) · docker-compose.aws.yml (the instance)
+infra/terraform/   the AWS demo deployment: EC2, ECR, S3, Cognito, IAM (incl. GitHub OIDC), CloudWatch, budget
 .github/workflows/ ci.yml — ruff + pytest
 run_demo.py        ingest the labels locally and ask three questions
 ask.sh             CLI against the API: question in, cited answer and metrics out

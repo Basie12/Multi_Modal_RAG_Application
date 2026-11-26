@@ -1,0 +1,74 @@
+# The stack on the single AWS instance (infra/terraform). Same services as
+# docker-compose.yml minus MinIO and Postgres (S3 is real; Postgres is unused).
+# Images come from ECR; variables from /opt/rag/.env, written by user_data.
+# Only the UI is published; the API listens on the instance's loopback.
+name: fda-rag
+
+x-env: &env
+  ENVIRONMENT: prod
+  LOG_LEVEL: INFO
+  QDRANT_URL: http://qdrant:6333
+  QDRANT_COLLECTION: chunks
+  REDIS_URL: redis://redis:6379/0
+  S3_BUCKET: ${S3_BUCKET}
+  AWS_REGION: ${AWS_REGION}
+  LLM_PROVIDER: bedrock
+  BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID}
+  COGNITO_USER_POOL_ID: ${COGNITO_USER_POOL_ID}
+  COGNITO_APP_CLIENT_ID: ${COGNITO_APP_CLIENT_ID}
+  OUTPUT_DIR: /tmp/work/parsed
+  WORK_DIR: /tmp/work
+
+x-logging: &logging
+  driver: awslogs
+  options:
+    awslogs-region: ${AWS_REGION}
+    awslogs-group: ${LOG_GROUP}
+    tag: "{{.Name}}"
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.13.6
+    restart: unless-stopped
+    volumes: [qdrant_data:/qdrant/storage]
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    logging: *logging
+
+  api:
+    image: ${REGISTRY}/${PROJECT}/api:${IMAGE_TAG}
+    restart: unless-stopped
+    environment: {<<: *env}
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on: [qdrant, redis]
+    logging: *logging
+
+  worker:
+    image: ${REGISTRY}/${PROJECT}/worker:${IMAGE_TAG}
+    restart: unless-stopped
+    environment: {<<: *env}
+    # One parse at a time: two in parallel ran out of memory next to the
+    # API's reranker in 8 GB.
+    command: ["celery", "-A", "src.workers.app", "worker", "--loglevel=info", "--concurrency=1",
+              "-Q", "parse.cpu,embed.batch,index.write"]
+    volumes: ["/opt/rag/corpus:/corpus:ro"]
+    depends_on: [qdrant, redis]
+    logging: *logging
+
+  ui:
+    image: ${REGISTRY}/${PROJECT}/ui:${IMAGE_TAG}
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:8000
+      COGNITO_REGION: ${AWS_REGION}
+      COGNITO_APP_CLIENT_ID: ${COGNITO_APP_CLIENT_ID}
+    ports: ["8501:8501"]
+    depends_on: [api]
+    logging: *logging
+
+volumes:
+  qdrant_data:
