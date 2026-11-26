@@ -167,7 +167,11 @@ class Settings(BaseSettings):
     dense_top_k: int = Field(default=100, gt=0)
     sparse_top_k: int = Field(default=100, gt=0)
     rrf_k: int = Field(default=60, gt=0)
-    rerank_top_n: int = Field(default=50, gt=0)
+    rerank_top_n: int = Field(default=20, gt=0)
+    """Hybrid candidates the cross-encoder reorders; its cost is linear in this.
+    On the label golden set 20 keeps Hit@1 (0.667) and the calibrated threshold
+    of 50, with Recall@5 0.933 vs 0.944, at 2.5x the speed: ~0.45 s per
+    candidate on a CPU-only server (no GPU on the demo instance)."""
     context_top_k: int = Field(default=6, gt=0)
     figure_slot_window: int = Field(default=10, ge=0)
     """If no figure is among the context_top_k chunks but one ranks within this
