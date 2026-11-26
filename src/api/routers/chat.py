@@ -8,6 +8,7 @@ identically either way.
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any, Optional
 
@@ -19,6 +20,8 @@ from sse_starlette.sse import EventSourceResponse
 from logger.custom_logger import CustomLogger
 from src.api.deps import get_generation, get_retrieval, get_user_context
 from src.core.context import UserContext
+from src.generation.context_builder import MAX_IMAGE_BYTES
+from src.repositories.object_store import read_artifact
 
 logger = CustomLogger().get_logger(__name__)
 
@@ -40,6 +43,8 @@ class CitationOut(BaseModel):
     content_type: str
     snippet: str
     score: float
+    image_b64: Optional[str] = None
+    """A cited figure's PNG, base64, so the UI can show it next to the answer."""
 
 
 class ChatResponse(BaseModel):
@@ -56,6 +61,29 @@ class ChatResponse(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     degraded: list[str] = Field(default_factory=list)
+
+
+def _figures(citations, include_images: bool) -> dict[int, str]:
+    """Cited figures' PNGs by marker (S3 reads, so run off the event loop)."""
+    if not include_images:
+        return {}
+    found = {}
+    for c in citations:
+        if c.content_type == "image" and c.image_uri:
+            data = _figure_b64(c.image_uri)
+            if data:
+                found[c.marker] = data
+    return found
+
+
+def _figure_b64(uri: str) -> Optional[str]:
+    """The figure's bytes, or None (the UI then shows only its caption)."""
+    try:
+        data = read_artifact(uri)
+    except Exception as exc:
+        logger.warning("figure_unavailable", image_uri=uri, error=str(exc))
+        return None
+    return base64.b64encode(data).decode("ascii") if len(data) <= MAX_IMAGE_BYTES else None
 
 
 @router.post("", response_model=ChatResponse, summary="Ask a question")
@@ -75,6 +103,7 @@ async def ask(
         top_k=request.top_k, include_images=request.include_images,
         document_ids=request.document_ids,
     )
+    figures = await run_in_threadpool(_figures, answer.citations, request.include_images)
     report = answer.citation_report
     return ChatResponse(
         question=answer.question,
@@ -86,6 +115,7 @@ async def ask(
                 marker=c.marker, document_id=c.document_id, page_no=c.page_no,
                 section_ref=c.section_ref, content_type=c.content_type,
                 snippet=c.snippet, score=c.score,
+                image_b64=figures.get(c.marker),
             ) for c in answer.citations
         ],
         citation_coverage=report.coverage if report else 0.0,
