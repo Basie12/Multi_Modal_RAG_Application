@@ -56,10 +56,10 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 | Evaluation | **Working** | 53-question verified golden set; retrieval, abstention, citation coverage, numeric exactness |
 | API, worker, storage | **Working** | FastAPI, Celery, content-addressed S3 / MinIO, Docker Compose |
 | UI | **Working** | Streamlit (`apps/ui`): questions, cited answers, sources, refusals; an HTTP client of the API |
-| Tests + CI | **Working** | 234 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 239 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Working** | Amazon Cognito JWTs verified (signature, issuer, expiry, app client); tenant from a token claim; fails closed when unconfigured |
 | Containers | **Working** | API image (4.3 GB) carries CPU torch and the reranker; models are baked in and load offline in ~4 s |
-| Eval regression gate | Not built | CI runs tests, not the eval — see [Roadmap](#roadmap) |
+| Eval regression gate | **Working** | Every PR: hybrid retrieval on the golden set vs `evaluation/baseline.json`; a drop over 0.02 fails the build |
 
 ---
 
@@ -501,6 +501,17 @@ Knobs at the top of `01`: `USE_RERANKER` (first run downloads ~2 GB), `USE_LLM`
 | Citation coverage | Share of factual claims carrying a valid citation (needs generation) |
 | Numeric exactness | Share of `expected_numbers` stated exactly: compared by value ("0.90" = "0.9"), never inside another number, with the unit after it, ranges whole (needs generation) |
 
+### The CI gate
+
+`python -m evaluation.gate` parses the three labels, indexes them in an
+in-memory Qdrant, runs the golden set through **hybrid retrieval** (no reranker,
+no LLM) and compares Recall@5, Recall@20, nDCG@5, MRR and Hit@1 with
+`evaluation/baseline.json`. A drop of more than 0.02 fails. CI runs it on every
+pull request (about 3 minutes; free). It covers what changes most — parsing,
+tables, chunking, embedding, fusion. After an intended change, refresh the
+baseline with `python -m evaluation.gate --update-baseline` and commit it with
+the change.
+
 ### Running it
 
 `run` evaluates against an existing index, so ingest first (`python
@@ -573,7 +584,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                          # 234 tests, a few seconds, no Tesseract, server or network needed
+pytest -q                                          # 239 tests, a few seconds, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82     # the same lint CI runs
 ```
 
@@ -585,14 +596,17 @@ ruff check . --isolated --select E9,F63,F7,F82     # the same lint CI runs
 | `test_tables.py` | Header promotion, two-row and blank-corner headers, layout boxes, joins across page breaks, captions, row groups per page |
 | `test_retrieval.py` | One sigmoid on the cross-encoder's logits; the named-section match |
 | `test_citations.py`, `test_generation.py` | Cited lists and tables, refusals, only sources the model received are citable |
+| `test_gate.py` | The gate fails only on a drop larger than the tolerance |
 | `test_golden_check.py`, `test_numeric_exactness.py` | The golden set matches the label PDFs; number matching rules |
 | `test_calibration.py` | Threshold selection rule, sweep and AUC |
 | `test_auth.py` | Cognito tokens: ID and access tokens accepted; wrong key, expired, wrong issuer, wrong app client, no tenant refused; fail closed without a user pool; local mode |
 | `test_ingestion.py`, `test_tenant_isolation.py` | Dedupe by file content; two tenants ingesting the same label stay separate; a missing tenant filter raises |
 | `test_parsing.py` | The fallback heading pattern for PDFs without a contents list |
 
-`.github/workflows/ci.yml` runs on every pull request and push to `main`:
-Python 3.12, `pip install -r requirements.txt`, ruff (crash-class rules), pytest.
+`.github/workflows/ci.yml` runs on every pull request and push to `main`, as
+two parallel jobs: **lint and test** (Python 3.12, ruff crash-class rules,
+pytest) and **eval gate** (Tesseract, the retrieval eval against
+`evaluation/baseline.json`; see [The CI gate](#the-ci-gate)).
 
 ---
 
@@ -848,18 +862,19 @@ ask.sh             CLI against the API: question in, cited answer and metrics ou
 | 4 | Token verification, RBAC filtering, audit log | partial (tenant isolation ✅) |
 | 5 | Hybrid + reranking, calibrated abstention | ✅ |
 | 6 | Evaluation: verified golden set, numeric exactness, citations | ✅ |
-| 7 | Deployment: reranker in images, figures in object storage, **eval regression gate** | next |
+| 7 | Deployment: reranker in images ✅, eval regression gate ✅, AWS (one EC2, Terraform, CD) | next |
 | 8 | Table store for cross-row questions, label version tracking | — |
 
-The next piece is the **eval regression gate**: run the retrieval-only eval in
-CI and fail the build when nDCG@5 or Recall@20 drops past a tolerance.
+The next piece is a low-cost AWS deployment: one EC2 instance running the
+compose stack, created and destroyed with Terraform, deployed by GitHub Actions.
 
 ---
 
 ## Not built, and why
 
-**Eval regression gate** — next. It needs the embedding and reranker models
-cached in CI and a stored baseline.
+**Reranked and generation evals in CI** — the gate runs hybrid retrieval only.
+The reranked eval needs a 2 GB model and ~10 minutes of CPU per run, and the
+generation eval costs Bedrock calls; both run on demand.
 
 **PostgreSQL** — compose runs it, but no code uses it yet; document metadata
 lives in Qdrant payloads. Needed for identity and the audit trail.
