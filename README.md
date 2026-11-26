@@ -55,8 +55,8 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 | Generation | **Working** | Bedrock Converse / Anthropic / OpenAI; figures sent as images; citation and refusal checks |
 | Evaluation | **Working** | 53-question verified golden set; retrieval, abstention, citation coverage, numeric exactness |
 | API, worker, storage | **Working** | FastAPI, Celery, content-addressed S3 / MinIO, Docker Compose |
-| UI | **Working** | Streamlit (`apps/ui`): questions, cited answers, sources, refusals; an HTTP client of the API |
-| Tests + CI | **Working** | 234 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| UI | **Working** | Streamlit (`apps/ui`): Cognito sign-in, questions, cited answers, sources, refusals; an HTTP client of the API |
+| Tests + CI | **Working** | 241 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Working** | Amazon Cognito JWTs verified (signature, issuer, expiry, app client); tenant from a token claim; fails closed when unconfigured |
 | Containers | **Working** | API image (4.3 GB) carries CPU torch and the reranker; models are baked in and load offline in ~4 s |
 | Eval regression gate | Not built | CI runs tests, not the eval — see [Roadmap](#roadmap) |
@@ -368,9 +368,12 @@ sidebar restricts the labels searched and shows whether the API is ready and
 which reranker and model it runs.
 
 It is an HTTP client of the API and never imports `src/`. Locally it calls
-`API_URL` without a token. Behind the AWS load balancer with Cognito sign-in,
-the load balancer passes the signed-in user's access token in
-`x-amzn-oidc-accesstoken`, and the UI forwards it to the API.
+`API_URL` without a token. With `COGNITO_REGION` and `COGNITO_APP_CLIENT_ID`
+set (the AWS deployment) it shows a sign-in form first: username and password
+go to Cognito's public sign-in API (`apps/ui/cognito.py`, standard library
+only, no AWS credentials), a first sign-in sets a permanent password, and the
+user's ID token goes to the API, which verifies it. The token is refreshed
+before it expires; a refused one brings the sign-in form back.
 
 ```bash
 uv pip install -r apps/ui/requirements.txt
@@ -565,7 +568,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                          # 234 tests, a few seconds, no Tesseract, server or network needed
+pytest -q                                          # 241 tests, a few seconds, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82     # the same lint CI runs
 ```
 
@@ -579,6 +582,7 @@ ruff check . --isolated --select E9,F63,F7,F82     # the same lint CI runs
 | `test_citations.py`, `test_generation.py` | Cited lists and tables, refusals, only sources the model received are citable |
 | `test_golden_check.py`, `test_numeric_exactness.py` | The golden set matches the label PDFs; number matching rules |
 | `test_calibration.py` | Threshold selection rule, sweep and AUC |
+| `test_ui_cognito.py` | The UI's Cognito sign-in: tokens, first-sign-in new password, wrong password, refresh |
 | `test_auth.py` | Cognito tokens: ID and access tokens accepted; wrong key, expired, wrong issuer, wrong app client, no tenant refused; fail closed without a user pool; local mode |
 | `test_ingestion.py`, `test_tenant_isolation.py` | Dedupe by file content; two tenants ingesting the same label stay separate; a missing tenant filter raises |
 | `test_parsing.py` | The fallback heading pattern for PDFs without a contents list |
