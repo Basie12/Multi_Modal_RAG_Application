@@ -56,7 +56,7 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 | Evaluation | **Working** | 53-question verified golden set; retrieval, abstention, citation coverage, numeric exactness |
 | API, worker, storage | **Working** | FastAPI, Celery, content-addressed S3 / MinIO, Docker Compose |
 | UI | **Working** | Streamlit (`apps/ui`): questions, cited answers, sources, refusals; an HTTP client of the API |
-| Tests + CI | **Working** | 234 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| Tests + CI | **Working** | 239 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Working** | Amazon Cognito JWTs verified (signature, issuer, expiry, app client); tenant from a token claim; fails closed when unconfigured |
 | Containers | **Working** | API image (4.3 GB) carries CPU torch and the reranker; models are baked in and load offline in ~4 s |
 | Eval regression gate | **Working** | Every PR: hybrid retrieval on the golden set vs `evaluation/baseline.json`; a drop over 0.02 fails the build |
