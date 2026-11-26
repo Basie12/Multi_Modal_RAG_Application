@@ -37,8 +37,9 @@ class Tokens:
 @dataclass
 class NewPasswordRequired:
     """First sign-in of an admin-created user: set a permanent password."""
-    username: str
+    username: str          # what the user typed (their email)
     session: str
+    user_id: str = ""      # Cognito's username for the challenge (USER_ID_FOR_SRP)
 
 
 class CognitoClient:
@@ -60,7 +61,10 @@ class CognitoClient:
             error = json.loads(exc.read() or b"{}")
             kind = str(error.get("__type", "")).split("#")[-1]
             if kind in ("NotAuthorizedException", "UserNotFoundException"):
-                raise AuthError("Wrong username or password.") from None
+                # Cognito's own message says which: a wrong password, an expired
+                # temporary password, an expired sign-in session. With
+                # prevent_user_existence_errors it never reveals whether a user exists.
+                raise AuthError(error.get("message") or "Wrong username or password.") from None
             if kind == "PasswordResetRequiredException":
                 raise AuthError("Your password must be reset by an administrator.") from None
             if kind == "InvalidPasswordException":
@@ -80,7 +84,10 @@ class CognitoClient:
             "AuthFlow": "USER_PASSWORD_AUTH", "ClientId": self.client_id,
             "AuthParameters": {"USERNAME": username, "PASSWORD": password}})
         if result.get("ChallengeName") == "NEW_PASSWORD_REQUIRED":
-            return NewPasswordRequired(username=username, session=result["Session"])
+            # The pool signs in by email, but the challenge must name the user by
+            # Cognito's own username, which it returns as USER_ID_FOR_SRP.
+            user_id = result.get("ChallengeParameters", {}).get("USER_ID_FOR_SRP") or username
+            return NewPasswordRequired(username=username, session=result["Session"], user_id=user_id)
         if "AuthenticationResult" not in result:
             raise AuthError(f"Unsupported sign-in step: {result.get('ChallengeName')}.")
         return self._tokens(result)
@@ -89,7 +96,8 @@ class CognitoClient:
         result = self._call("RespondToAuthChallenge", {
             "ChallengeName": "NEW_PASSWORD_REQUIRED", "ClientId": self.client_id,
             "Session": challenge.session,
-            "ChallengeResponses": {"USERNAME": challenge.username, "NEW_PASSWORD": new_password}})
+            "ChallengeResponses": {"USERNAME": challenge.user_id or challenge.username,
+                                   "NEW_PASSWORD": new_password}})
         return self._tokens(result)
 
     def refresh(self, tokens: Tokens) -> Tokens:
