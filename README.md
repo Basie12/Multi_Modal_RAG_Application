@@ -67,41 +67,31 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 
 ## How it works
 
-```
-            ┌──────────┐
-            │  Client  │   Streamlit UI · curl · ask.sh · eval runner
-            └────┬─────┘
-                 │
-          ┌──────▼─────────────────────────────┐
-          │  FastAPI                           │
-          │  POST /v1/documents                │──┐ bytes
-          │  POST /v1/documents/upload-url     │  │
-          │  POST /v1/documents/commit         │  │
-          │  GET  /v1/documents/jobs/{job_id}  │  │
-          │  POST /v1/chat   /stream   /search │  │
-          │  GET  /health    /ready            │  │
-          └──────┬─────────────────────────────┘  │
-                 │ enqueue ingest.document        ▼
-            ┌────▼─────┐                   ┌─────────────┐
-            │  Redis   │                   │  S3 / MinIO │
-            └────┬─────┘                   │  {tenant}/  │
-                 │                         │  originals/ │
-          ┌──────▼──────┐   download       │  {sha256}   │
-          │   Celery    │◄─────────────────┴─────────────┘
-          │   worker    │   queue: parse.cpu
-          └──────┬──────┘
-                 │  parse → chunk → embed → index
-                 ▼
-     ┌───────────────────────────┐      ┌──────────────┐
-     │   QdrantRepository        │◄─────┤  Retrieval   │
-     │   mandatory tenant filter │      │  dense+sparse│
-     │   dense + sparse vectors  │      │  RRF → rerank│
-     └───────────────────────────┘      └──────┬───────┘
-                                               │
-                                        ┌──────▼───────┐
-                                        │  Generation  │
-                                        │  + citations │
-                                        └──────────────┘
+A label is indexed once by the worker; every question is answered by the API from what was stored. The same containers run locally (Docker Compose, MinIO for S3) and on AWS.
+
+```mermaid
+flowchart TB
+    subgraph index ["① Indexing a label · worker"]
+        direction LR
+        pdf["Label PDF"] --> parse["Parse<br/>text · sections ·<br/>tables · figures"] --> chunk["Chunk<br/>label · page · section"] --> embed["Embed<br/>dense + sparse"]
+    end
+
+    subgraph stores ["Storage"]
+        direction LR
+        qdrant[("Qdrant<br/>chunks + vectors,<br/>tenant-scoped")]
+        s3[("S3 / MinIO<br/>PDFs + figure images")]
+        qdrant ~~~ s3
+    end
+
+    subgraph answer ["② Answering a question · API"]
+        direction LR
+        q["Question"] --> search["Hybrid search<br/>dense + sparse"] --> rerank["Rerank<br/>top 20"] --> gate{"Score<br/>≥ 0.62?"}
+        gate -- "no" --> refuse["Refuse<br/>no model call"]
+        gate -- "yes" --> llm["Claude on Bedrock<br/>sources + figure images"] --> check["Citation<br/>check"] --> out["Cited<br/>answer"]
+    end
+
+    index -- "write" --> stores
+    stores -- "read" --> answer
 ```
 
 The API never parses. It stores the bytes in object storage and returns `202`
@@ -396,41 +386,44 @@ API_URL=http://localhost:8000 streamlit run apps/ui/app.py
 
 A low-cost, end-to-end deployment for demos: one EC2 instance runs the compose
 stack from ECR images, created and destroyed with Terraform
-(`infra/terraform/`), deployed by GitHub Actions.
-
-```
-pull request ─► CI: lint, tests, eval gate
-merge to main ─► CI ─► Deploy: build 3 images ─► ECR ─► SSM on the instance:
-                       deploy.sh <sha> ─► smoke.sh (real models loaded?) ─► ingest.sh
-```
+(`infra/terraform/`), deployed by GitHub Actions. It ran end to end in November
+2026 and is now torn down (`terraform destroy`); `terraform apply` and a Deploy
+run bring it back in about 40 minutes.
 
 ### Deployed architecture
 
-```
-                         ┌──────────────────── GitHub ─────────────────────┐
-  pull request ────────► │ CI: ruff · pytest · eval gate (vs baseline.json) │
-  merge to main ───────► │ Deploy: build api, worker, ui images             │
-                         └───────┬───────────────────────────────┬─────────┘
-                                 │ OIDC → deploy role (no keys)  │ SSM send-command
-                                 ▼                               ▼
-                       ┌───────────────────┐    ┌─────────── EC2 t3.large (default VPC) ───────────┐
-                       │ ECR: api · worker │───►│  deploy.sh → smoke.sh → ingest.sh                │
-                       │      · ui         │pull│                                                   │
-                       └───────────────────┘    │  ui :8501 ──► api :8000 (127.0.0.1 only)          │
-                                                │   │            │  hybrid search · rerank (CPU)    │
-   Browser (one allowed IP) ──HTTP :8501──────► │   │            ▼                                  │
-        │                                       │   │         qdrant ◄── worker ◄── redis           │
-        │ sign-in (USER_PASSWORD_AUTH)          │   │                      │ parse · embed · index  │
-        ▼                                       └───┼──────────────────────┼────────────────────────┘
-  ┌──────────────┐  ID token, verified by the API   │  instance role       │
-  │ Cognito user │◄─────────────────────────────────┘  (no keys on disk)   │
-  │ pool         │                                    ▼                     ▼
-  └──────────────┘        ┌──────────────────┐  ┌──────────────────────────────────────┐
-                          │ Bedrock: Claude  │  │ S3: corpus/ (label PDFs)             │
-                          │ Sonnet (answers, │  │     {tenant}/versions/…/figures/*.png│
-                          │ reads figures)   │  └──────────────────────────────────────┘
-                          └──────────────────┘  CloudWatch: container logs · error and
-                                                health alarms · monthly budget alert
+Every pull request runs the tests and the eval gate; a green merge to `main` builds the images, pushes them to ECR and deploys them to the instance over SSM. Only the UI is reachable from outside, and only from one IP; the containers reach AWS services through the instance's IAM role, with no keys on disk.
+
+```mermaid
+flowchart TB
+    subgraph github ["GitHub Actions"]
+        direction LR
+        pr["Pull request"] --> ci["CI<br/>tests · eval gate"] --> build["Merge to main<br/>build 3 images"]
+    end
+
+    subgraph aws ["AWS · created and destroyed by Terraform"]
+        direction TB
+        subgraph ec2 ["EC2 t3.large · Docker Compose"]
+            direction LR
+            ui["ui<br/>Streamlit"] --> api["api<br/>search · rerank"] --> qdrant[("qdrant")]
+            redis[("redis")] --> worker["worker<br/>parse · embed"] --> qdrant
+        end
+        subgraph managed ["Managed services · reached through the instance role"]
+            direction LR
+            cognito["Cognito<br/>sign-in"]
+            bedrock["Bedrock<br/>Claude"]
+            s3[("S3<br/>PDFs · figures")]
+            ecr[("ECR<br/>images")]
+            cw["CloudWatch<br/>logs · alarms"]
+            cognito ~~~ bedrock ~~~ s3 ~~~ ecr ~~~ cw
+        end
+        ec2 --- managed
+    end
+
+    browser(["Browser · one allowed IP"])
+    github ~~~ browser
+    github -- "OIDC role: push images, deploy over SSM" --> aws
+    browser -- "HTTP :8501" --> ec2
 ```
 
 | Piece | Choice | Why |
