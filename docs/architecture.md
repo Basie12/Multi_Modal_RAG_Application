@@ -235,3 +235,9 @@ lives in Qdrant payloads. Needed for identity and the audit trail.
 
 **OpenTelemetry** — deferred. Retrieval and generation timings are already
 reported per query, and structlog correlates a request across API and worker.
+
+## Roadmap
+
+- Tables as a queryable store, for comparisons across whole tables
+- Label version tracking, so answers name the label revision they come from
+- HTTPS and a load balancer for multi-user production deployments
