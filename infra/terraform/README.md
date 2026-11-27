@@ -39,7 +39,7 @@ are billed while it is stopped. `terraform destroy` removes everything.
    terraform apply
    ```
 
-   `apply` creates 25 resources. With `alert_email` set, confirm the SNS
+   `apply` creates 30 resources. With `alert_email` set, confirm the SNS
    subscription email AWS sends.
 
 2. **Let GitHub deploy.** Give the Deploy workflow the two outputs it needs
