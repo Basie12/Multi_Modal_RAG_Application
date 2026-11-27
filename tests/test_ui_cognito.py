@@ -46,18 +46,22 @@ def test_sign_in_returns_tokens(client, monkeypatch):
 
 
 def test_first_sign_in_asks_for_a_new_password(client, monkeypatch):
-    fake = FakeCognito((200, {"ChallengeName": "NEW_PASSWORD_REQUIRED", "Session": "s1"}), (200, AUTH))
+    # The pool signs in by email; the challenge names the user by Cognito's username.
+    challenge_reply = {"ChallengeName": "NEW_PASSWORD_REQUIRED", "Session": "s1",
+                       "ChallengeParameters": {"USER_ID_FOR_SRP": "5438d488-uuid"}}
+    fake = FakeCognito((200, challenge_reply), (200, AUTH))
     monkeypatch.setattr(cognito.urllib.request, "urlopen", fake)
-    challenge = client.sign_in("new.user", "temporary")
-    assert isinstance(challenge, NewPasswordRequired)
+    challenge = client.sign_in("new.user@example.com", "temporary")
+    assert isinstance(challenge, NewPasswordRequired) and challenge.username == "new.user@example.com"
     assert client.set_new_password(challenge, "Permanent-1").id_token == "id-1"
-    assert fake.calls[1][1]["ChallengeResponses"] == {"USERNAME": "new.user", "NEW_PASSWORD": "Permanent-1"}
+    assert fake.calls[1][1]["ChallengeResponses"] == {"USERNAME": "5438d488-uuid", "NEW_PASSWORD": "Permanent-1"}
 
 
 def test_wrong_password_is_a_readable_error(client, monkeypatch):
     monkeypatch.setattr(cognito.urllib.request, "urlopen",
-                        FakeCognito((400, {"__type": "NotAuthorizedException", "message": "Incorrect"})))
-    with pytest.raises(AuthError, match="Wrong username or password"):
+                        FakeCognito((400, {"__type": "NotAuthorizedException",
+                                           "message": "Temporary password has expired and must be reset by an administrator."})))
+    with pytest.raises(AuthError, match="Temporary password has expired"):
         client.sign_in("someone", "bad")
 
 

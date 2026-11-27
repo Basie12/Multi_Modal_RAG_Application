@@ -73,6 +73,8 @@ def sign_in_page() -> None:
             result = COGNITO.sign_in(username.strip(), password)
     except AuthError as exc:
         st.error(str(exc))
+        if isinstance(challenge, NewPasswordRequired) and "session" in str(exc).lower():
+            st.session_state.challenge = None   # the challenge expired: sign in again
         return
     if isinstance(result, NewPasswordRequired):
         st.session_state.challenge = result
