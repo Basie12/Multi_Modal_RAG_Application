@@ -67,47 +67,38 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 
 ## How it works
 
-```
-            ┌──────────┐
-            │  Client  │   Streamlit UI · curl · ask.sh · eval runner
-            └────┬─────┘
-                 │
-          ┌──────▼─────────────────────────────┐
-          │  FastAPI                           │
-          │  POST /v1/documents                │──┐ bytes
-          │  POST /v1/documents/upload-url     │  │
-          │  POST /v1/documents/commit         │  │
-          │  GET  /v1/documents/jobs/{job_id}  │  │
-          │  POST /v1/chat   /stream   /search │  │
-          │  GET  /health    /ready            │  │
-          └──────┬─────────────────────────────┘  │
-                 │ enqueue ingest.document        ▼
-            ┌────▼─────┐                   ┌─────────────┐
-            │  Redis   │                   │  S3 / MinIO │
-            └────┬─────┘                   │  {tenant}/  │
-                 │                         │  originals/ │
-          ┌──────▼──────┐   download       │  {sha256}   │
-          │   Celery    │◄─────────────────┴─────────────┘
-          │   worker    │   queue: parse.cpu
-          └──────┬──────┘
-                 │  parse → chunk → embed → index
-                 ▼
-     ┌───────────────────────────┐      ┌──────────────┐
-     │   QdrantRepository        │◄─────┤  Retrieval   │
-     │   mandatory tenant filter │      │  dense+sparse│
-     │   dense + sparse vectors  │      │  RRF → rerank│
-     └───────────────────────────┘      └──────┬───────┘
-                                               │
-                                        ┌──────▼───────┐
-                                        │  Generation  │
-                                        │  + citations │
-                                        └──────────────┘
+The services, and what each one talks to. The same containers run locally (Docker Compose, MinIO for S3) and on AWS.
+
+```mermaid
+flowchart LR
+    user(["User"]) --> ui["Streamlit UI"]
+    cli(["curl · ask.sh · eval runner"]) --> api
+    ui -- "HTTP + ID token" --> api["FastAPI<br/>/v1/chat · /v1/documents"]
+
+    api -- "store the PDF" --> store[("S3 / MinIO<br/>PDFs · figure images")]
+    api -- "enqueue job" --> redis[("Redis")]
+    redis --> worker["Celery worker<br/>parse · chunk · embed"]
+    worker -- "download PDF,<br/>upload figures" --> store
+    worker -- "chunks + vectors" --> qdrant[("Qdrant<br/>tenant-scoped")]
+
+    api -- "hybrid search" --> qdrant
+    api -- "read cited figures" --> store
+    api -- "prompt + images" --> llm["Claude Sonnet<br/>on Bedrock"]
 ```
 
 The API never parses. It stores the bytes in object storage and returns `202`
 with a job id; everything expensive happens in the worker.
 
 ### Ingestion, stage by stage
+
+```mermaid
+flowchart LR
+    pdf["Label PDF"] --> parse["Parse<br/>text · sections ·<br/>tables · figures"]
+    parse --> chunk["Chunk<br/>label · page · section<br/>on every chunk"]
+    chunk --> embed["Embed<br/>dense bge-small<br/>+ sparse BM25"]
+    embed --> qdrant[("Qdrant<br/>tenant-scoped")]
+    parse -- "figure PNGs" --> store[("S3 / MinIO")]
+```
 
 | Stage | Module | What it does |
 |---|---|---|
@@ -124,6 +115,18 @@ with a job id; everything expensive happens in the worker.
 `IngestionPipeline` (`src/ingestion/pipeline.py`) adds embedding and indexing.
 
 ### Answering a question
+
+```mermaid
+flowchart LR
+    q["Question"] --> search["Hybrid search<br/>dense + sparse,<br/>RRF"]
+    search --> rerank["Rerank<br/>cross-encoder,<br/>top 20"]
+    rerank --> gate{"Best score<br/>≥ 0.62?"}
+    gate -- "no" --> refuse["Refuse<br/>no model call"]
+    gate -- "yes" --> context["Context<br/>6 numbered sources<br/>+ figure images"]
+    context --> llm["Claude Sonnet<br/>on Bedrock"]
+    llm --> check["Citation<br/>check"]
+    check --> out["Cited answer"]
+```
 
 1. **Retrieve** (`src/retrieval/service.py`): one Qdrant query fuses dense and
    sparse candidates with Reciprocal Rank Fusion, under the caller's tenant filter.
@@ -396,41 +399,54 @@ API_URL=http://localhost:8000 streamlit run apps/ui/app.py
 
 A low-cost, end-to-end deployment for demos: one EC2 instance runs the compose
 stack from ECR images, created and destroyed with Terraform
-(`infra/terraform/`), deployed by GitHub Actions.
+(`infra/terraform/`), deployed by GitHub Actions. It ran end to end in November
+2026 and is now torn down (`terraform destroy`); `terraform apply` and a Deploy
+run bring it back in about 40 minutes.
 
-```
-pull request ─► CI: lint, tests, eval gate
-merge to main ─► CI ─► Deploy: build 3 images ─► ECR ─► SSM on the instance:
-                       deploy.sh <sha> ─► smoke.sh (real models loaded?) ─► ingest.sh
+**Delivery.** Every pull request runs the tests and the eval gate; a green merge to `main` builds the images and deploys them over SSM.
+
+```mermaid
+flowchart LR
+    pr["Pull request"] --> ci["CI<br/>ruff · pytest ·<br/>eval gate"]
+    ci -- "green, merged<br/>to main" --> build["Deploy: build<br/>api · worker · ui"]
+    build -- "push" --> ecr[("ECR")]
+    build -- "SSM command" --> deploy["deploy.sh<br/>pull images,<br/>restart stack"]
+    deploy --> smoke["smoke.sh<br/>real models loaded?"]
+    smoke --> ingest["ingest.sh<br/>index new labels"]
+    ecr -. "pull" .-> deploy
 ```
 
 ### Deployed architecture
 
-```
-                         ┌──────────────────── GitHub ─────────────────────┐
-  pull request ────────► │ CI: ruff · pytest · eval gate (vs baseline.json) │
-  merge to main ───────► │ Deploy: build api, worker, ui images             │
-                         └───────┬───────────────────────────────┬─────────┘
-                                 │ OIDC → deploy role (no keys)  │ SSM send-command
-                                 ▼                               ▼
-                       ┌───────────────────┐    ┌─────────── EC2 t3.large (default VPC) ───────────┐
-                       │ ECR: api · worker │───►│  deploy.sh → smoke.sh → ingest.sh                │
-                       │      · ui         │pull│                                                   │
-                       └───────────────────┘    │  ui :8501 ──► api :8000 (127.0.0.1 only)          │
-                                                │   │            │  hybrid search · rerank (CPU)    │
-   Browser (one allowed IP) ──HTTP :8501──────► │   │            ▼                                  │
-        │                                       │   │         qdrant ◄── worker ◄── redis           │
-        │ sign-in (USER_PASSWORD_AUTH)          │   │                      │ parse · embed · index  │
-        ▼                                       └───┼──────────────────────┼────────────────────────┘
-  ┌──────────────┐  ID token, verified by the API   │  instance role       │
-  │ Cognito user │◄─────────────────────────────────┘  (no keys on disk)   │
-  │ pool         │                                    ▼                     ▼
-  └──────────────┘        ┌──────────────────┐  ┌──────────────────────────────────────┐
-                          │ Bedrock: Claude  │  │ S3: corpus/ (label PDFs)             │
-                          │ Sonnet (answers, │  │     {tenant}/versions/…/figures/*.png│
-                          │ reads figures)   │  └──────────────────────────────────────┘
-                          └──────────────────┘  CloudWatch: container logs · error and
-                                                health alarms · monthly budget alert
+What runs where once deployed. Only the UI is reachable from outside, and only from one IP; the containers reach AWS services through the instance's IAM role, with no keys on disk.
+
+```mermaid
+flowchart TB
+    browser(["Browser · one allowed IP"])
+
+    subgraph ec2 ["EC2 t3.large · Docker Compose (images pulled from ECR on deploy)"]
+        ui["ui<br/>Streamlit :8501"]
+        api["api<br/>search · rerank"]
+        worker["worker<br/>parse · embed"]
+        qdrant[("qdrant")]
+        redis[("redis")]
+    end
+
+    cognito["AWS Cognito<br/>user sign-in"]
+    bedrock["AWS Bedrock<br/>Claude Sonnet"]
+    s3[("AWS S3<br/>PDFs · figures")]
+    cw["AWS CloudWatch<br/>logs · alarms · budget"]
+
+    browser -- "HTTP" --> ui
+    ui -- "sign in" --> cognito
+    ui -- "question + ID token" --> api
+    api -- "search" --> qdrant
+    redis -- "jobs" --> worker
+    worker -- "chunks" --> qdrant
+    api -- "generate" --> bedrock
+    api -- "figures" --> s3
+    worker -- "PDFs, figures" --> s3
+    api -. "logs" .-> cw
 ```
 
 | Piece | Choice | Why |
