@@ -56,11 +56,12 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 | Generation | **Working** | Bedrock Converse / Anthropic / OpenAI; figures sent as images; citation and refusal checks |
 | Evaluation | **Working** | 53-question verified golden set; retrieval, abstention, citation coverage, numeric exactness |
 | API, worker, storage | **Working** | FastAPI, Celery, content-addressed S3 / MinIO, Docker Compose |
-| UI | **Working** | Streamlit (`apps/ui`): Cognito sign-in, questions, cited answers, sources, refusals; an HTTP client of the API |
-| Tests + CI | **Working** | 243 pytest tests and a ruff error check on every PR (GitHub Actions) |
+| UI | **Working** | Streamlit (`apps/ui`): Cognito sign-in, questions, cited answers, sources with their figure images, refusals; an HTTP client of the API |
+| Tests + CI | **Working** | 246 pytest tests and a ruff error check on every PR (GitHub Actions) |
 | Authentication | **Working** | Amazon Cognito JWTs verified (signature, issuer, expiry, app client); tenant from a token claim; fails closed when unconfigured |
 | Containers | **Working** | API image (4.3 GB) carries CPU torch and the reranker; models are baked in and load offline in ~4 s |
 | Eval regression gate | **Working** | Every PR: hybrid retrieval on the golden set vs `evaluation/baseline.json`; a drop over 0.02 fails the build |
+| AWS deployment | **Deployed, tested** | Terraform (EC2, ECR, S3, Cognito, IAM, CloudWatch); CD from `main` over GitHub OIDC and SSM; figures in S3; sign-in and questions tested end to end |
 
 ---
 
@@ -113,7 +114,7 @@ with a job id; everything expensive happens in the worker.
 | Page text | `src/parsing/page_text.py` | PyMuPDF text layer per page, in reading order (`sort=True`) |
 | OCR gate | `src/parsing/ocr.py` | Tesseract runs only on a page with no usable text (under `OCR_MIN_CHARS` **and** fewer than three real words) or a scan. A figure page whose layer is just its caption keeps the caption |
 | Sections | `src/parsing/outline.py` | Headings come from the label's own "FULL PRESCRIBING INFORMATION: CONTENTS": a line is a heading only if it is listed. The contents list is not chunked; the Highlights are chunked by their own headings |
-| Figures | `src/parsing/images.py`, `src/parsing/figures.py` | Images the label numbers ("Figure N:") get their caption and a rendering, and become image chunks (caption + OCR text for retrieval, the image for the model). Structures, carton art and IFU drawings are not figures |
+| Figures | `src/parsing/images.py`, `src/parsing/figures.py` | Images the label numbers ("Figure N:") get their caption and a rendering, and become image chunks (caption + OCR text for retrieval, the image for the model). With `S3_BUCKET` set, the rendering is uploaded to object storage so the API can read it. Structures, carton art and IFU drawings are not figures |
 | Tables | `src/parsing/tables.py` | pdfplumber grids → tables: layout boxes dropped, tables joined across page breaks (each row keeps its page), one- and two-row headers read, the printed caption attached |
 | Chunking | `src/parsing/chunker.py` | Packs text to `CHUNK_SIZE_TOKENS` within sections; every chunk carries a prefix (label, page, section) and its top-level section title; table row groups cite their own page |
 | Embedding | `src/ingestion/embedder.py` | fastembed: dense `bge-small-en-v1.5` (384-dim) + sparse BM25; cached by chunk text |
@@ -403,6 +404,44 @@ merge to main ─► CI ─► Deploy: build 3 images ─► ECR ─► SSM on t
                        deploy.sh <sha> ─► smoke.sh (real models loaded?) ─► ingest.sh
 ```
 
+### Deployed architecture
+
+```
+                         ┌──────────────────── GitHub ─────────────────────┐
+  pull request ────────► │ CI: ruff · pytest · eval gate (vs baseline.json) │
+  merge to main ───────► │ Deploy: build api, worker, ui images             │
+                         └───────┬───────────────────────────────┬─────────┘
+                                 │ OIDC → deploy role (no keys)  │ SSM send-command
+                                 ▼                               ▼
+                       ┌───────────────────┐    ┌─────────── EC2 t3.large (default VPC) ───────────┐
+                       │ ECR: api · worker │───►│  deploy.sh → smoke.sh → ingest.sh                │
+                       │      · ui         │pull│                                                   │
+                       └───────────────────┘    │  ui :8501 ──► api :8000 (127.0.0.1 only)          │
+                                                │   │            │  hybrid search · rerank (CPU)    │
+   Browser (one allowed IP) ──HTTP :8501──────► │   │            ▼                                  │
+        │                                       │   │         qdrant ◄── worker ◄── redis           │
+        │ sign-in (USER_PASSWORD_AUTH)          │   │                      │ parse · embed · index  │
+        ▼                                       └───┼──────────────────────┼────────────────────────┘
+  ┌──────────────┐  ID token, verified by the API   │  instance role       │
+  │ Cognito user │◄─────────────────────────────────┘  (no keys on disk)   │
+  │ pool         │                                    ▼                     ▼
+  └──────────────┘        ┌──────────────────┐  ┌──────────────────────────────────────┐
+                          │ Bedrock: Claude  │  │ S3: corpus/ (label PDFs)             │
+                          │ Sonnet (answers, │  │     {tenant}/versions/…/figures/*.png│
+                          │ reads figures)   │  └──────────────────────────────────────┘
+                          └──────────────────┘  CloudWatch: container logs · error and
+                                                health alarms · monthly budget alert
+```
+
+| Piece | Choice | Why |
+|---|---|---|
+| Compute | One EC2 `t3.large` running the compose stack | The cheapest shape that runs the whole lifecycle; the same images as local |
+| Images | ECR, built by GitHub Actions | The API image bakes in the reranker and embedder, so it starts offline |
+| Deploys | GitHub OIDC → IAM role → SSM | No AWS keys in GitHub, no SSH port on the instance |
+| Figures and labels | S3 | The worker and the API share no disk; both read the bucket through the instance role |
+| Sign-in | Cognito, admin-created users | No self sign-up on a demo; the API verifies the ID token and reads the tenant from it |
+| Exposure | UI port only, one IP, plain HTTP | HTTPS needs a domain, a certificate and usually a load balancer; left out to keep the cost near zero |
+
 - **Runtime:** EC2 `t3.large` in the default VPC; only the UI port, only from
   your IP; no SSH (SSM). The instance role reaches Bedrock, the documents
   bucket, ECR and CloudWatch; no keys on the instance.
@@ -470,6 +509,7 @@ stack running with the labels ingested.
 |---|---|
 | `00_fda_data_discovery.ipynb` | The corpus before any parsing decision: SPL metadata, text layer per page, document parts, sections, tables and figures against the SPL counts |
 | `01_pipeline_walkthrough.ipynb` | The real code in `src/`, one stage at a time on the three labels |
+| `02_end_to_end.ipynb` | The running system: what the worker indexed, three questions through the API (a figure, a table, a refusal) with their answers and images, retrieval scores, the CI eval gate, the CI and Deploy workflows, the Terraform resources, and what the AWS run measured |
 
 `01` sections: 1–2 PDFs and the OCR gate · 3 full parse · 4 sections and
 Highlights · 5 figures · 6 tables · 7 chunks · 8 embedding and indexing ·
@@ -477,6 +517,8 @@ Highlights · 5 figures · 6 tables · 7 chunks · 8 embedding and indexing ·
 11 abstention calibration · 12 the exact prompt and answers · 13 the
 retrieval eval by label and content type · 14 placeholders. It needs no Docker:
 Qdrant runs in memory and artifacts go to `notebooks/_output/` (git-ignored).
+`02` needs the Docker stack with the labels ingested, and makes three Bedrock
+calls (~$0.03).
 
 **Kernel.** Register the project's `.venv` once:
 
@@ -613,7 +655,7 @@ Docker builds.
 ## Tests and CI
 
 ```bash
-pytest -q                                          # 243 tests, a few seconds, no Tesseract, server or network needed
+pytest -q                                          # 246 tests, a few seconds, no Tesseract, server or network needed
 ruff check . --isolated --select E9,F63,F7,F82     # the same lint CI runs
 ```
 
@@ -807,13 +849,6 @@ quotes the relevant label passages with citations. Whether that is acceptable
 or should be a plain refusal is a product decision; the golden set currently
 counts it as a false answer.
 
-**Figure images are local files.** `image_uri` is a path under `OUTPUT_DIR` on
-the machine that parsed the label. In one process (local runs, notebooks) the
-model gets the figure; with separate API and worker containers the API cannot
-read it, so only the caption and OCR text are used, and the UI shows a figure
-source by its caption, not its image. Uploading figures to object storage fixes
-both.
-
 **Tables reach the model as their chunks.** The context builder can replace a
 table chunk with the full table (`table_uri`), but ingestion never sets
 `table_uri`, so a large table is seen through its summary and the row groups
@@ -871,12 +906,12 @@ src/
   enrichment/ observability/ security/   placeholders for later phases
 evaluation/        metrics · runner (CLI) · calibration · golden_check · golden_set.jsonl · results/ (git-ignored)
 data/fda/          pdf/ (the three labels) · spl/ (their SPL XML); local Qdrant and parse output land in data/ (git-ignored)
-notebooks/         00_fda_data_discovery · 01_pipeline_walkthrough · _output/ (git-ignored)
+notebooks/         00_fda_data_discovery · 01_pipeline_walkthrough · 02_end_to_end · _output/ (git-ignored)
 tests/             pytest suite
 apps/ui/           Streamlit UI (HTTP client of the API)
 docker/            Dockerfile.api · Dockerfile.worker · Dockerfile.ui · docker-compose.yml (local) · docker-compose.aws.yml (the instance)
 infra/terraform/   the AWS demo deployment: EC2, ECR, S3, Cognito, IAM (incl. GitHub OIDC), CloudWatch, budget
-.github/workflows/ ci.yml — ruff + pytest
+.github/workflows/ ci.yml — ruff, pytest, eval gate · deploy.yml — images to ECR, deploy over SSM
 run_demo.py        ingest the labels locally and ask three questions
 ask.sh             CLI against the API: question in, cited answer and metrics out
 ```
@@ -893,11 +928,11 @@ ask.sh             CLI against the API: question in, cited answer and metrics ou
 | 4 | Token verification, RBAC filtering, audit log | partial (tenant isolation ✅) |
 | 5 | Hybrid + reranking, calibrated abstention | ✅ |
 | 6 | Evaluation: verified golden set, numeric exactness, citations | ✅ |
-| 7 | Deployment: reranker in images ✅, eval regression gate ✅, AWS (one EC2, Terraform, CD) | next |
+| 7 | Deployment: reranker in images, eval regression gate, AWS (one EC2, Terraform, CD), figures in S3 | ✅ |
 | 8 | Table store for cross-row questions, label version tracking | — |
 
-The next piece is a low-cost AWS deployment: one EC2 instance running the
-compose stack, created and destroyed with Terraform, deployed by GitHub Actions.
+The deployment runs end to end on AWS (see [Deploying to AWS](#deploying-to-aws));
+what is left is product work: tables as a queryable store, and label versions.
 
 ---
 
@@ -918,8 +953,10 @@ reported per query, and structlog correlates a request across API and worker.
 ## Stack
 
 Python 3.12 · FastAPI · Celery · Redis · Qdrant · S3 / MinIO · PyMuPDF ·
-Tesseract · pdfplumber · fastembed · sentence-transformers · AWS Bedrock ·
-Pydantic · structlog · pytest · ruff · GitHub Actions · Docker Compose
+Tesseract · pdfplumber · fastembed · sentence-transformers · AWS Bedrock
+(Claude Sonnet) · Streamlit · Amazon Cognito · Pydantic · structlog · pytest ·
+ruff · GitHub Actions · Docker Compose · Terraform · AWS EC2, ECR, S3, SSM,
+CloudWatch
 
 ---
 
