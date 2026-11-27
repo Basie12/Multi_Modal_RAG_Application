@@ -67,38 +67,37 @@ The corpus is three labels from DailyMed: Keytruda, Eliquis and Xarelto.
 
 ## How it works
 
-The services, and what each one talks to. The same containers run locally (Docker Compose, MinIO for S3) and on AWS.
+A label is indexed once by the worker; every question is answered by the API from what was stored. The same containers run locally (Docker Compose, MinIO for S3) and on AWS.
 
 ```mermaid
-flowchart LR
-    user(["User"]) --> ui["Streamlit UI"]
-    cli(["curl · ask.sh · eval runner"]) --> api
-    ui -- "HTTP + ID token" --> api["FastAPI<br/>/v1/chat · /v1/documents"]
+flowchart TB
+    subgraph index ["① Indexing a label · worker"]
+        direction LR
+        pdf["Label PDF"] --> parse["Parse<br/>text · sections ·<br/>tables · figures"] --> chunk["Chunk<br/>label · page · section"] --> embed["Embed<br/>dense + sparse"]
+    end
 
-    api -- "store the PDF" --> store[("S3 / MinIO<br/>PDFs · figure images")]
-    api -- "enqueue job" --> redis[("Redis")]
-    redis --> worker["Celery worker<br/>parse · chunk · embed"]
-    worker -- "download PDF,<br/>upload figures" --> store
-    worker -- "chunks + vectors" --> qdrant[("Qdrant<br/>tenant-scoped")]
+    subgraph stores ["Storage"]
+        direction LR
+        qdrant[("Qdrant<br/>chunks + vectors,<br/>tenant-scoped")]
+        s3[("S3 / MinIO<br/>PDFs + figure images")]
+        qdrant ~~~ s3
+    end
 
-    api -- "hybrid search" --> qdrant
-    api -- "read cited figures" --> store
-    api -- "prompt + images" --> llm["Claude Sonnet<br/>on Bedrock"]
+    subgraph answer ["② Answering a question · API"]
+        direction LR
+        q["Question"] --> search["Hybrid search<br/>dense + sparse"] --> rerank["Rerank<br/>top 20"] --> gate{"Score<br/>≥ 0.62?"}
+        gate -- "no" --> refuse["Refuse<br/>no model call"]
+        gate -- "yes" --> llm["Claude on Bedrock<br/>sources + figure images"] --> check["Citation<br/>check"] --> out["Cited<br/>answer"]
+    end
+
+    index -- "write" --> stores
+    stores -- "read" --> answer
 ```
 
 The API never parses. It stores the bytes in object storage and returns `202`
 with a job id; everything expensive happens in the worker.
 
 ### Ingestion, stage by stage
-
-```mermaid
-flowchart LR
-    pdf["Label PDF"] --> parse["Parse<br/>text · sections ·<br/>tables · figures"]
-    parse --> chunk["Chunk<br/>label · page · section<br/>on every chunk"]
-    chunk --> embed["Embed<br/>dense bge-small<br/>+ sparse BM25"]
-    embed --> qdrant[("Qdrant<br/>tenant-scoped")]
-    parse -- "figure PNGs" --> store[("S3 / MinIO")]
-```
 
 | Stage | Module | What it does |
 |---|---|---|
@@ -115,18 +114,6 @@ flowchart LR
 `IngestionPipeline` (`src/ingestion/pipeline.py`) adds embedding and indexing.
 
 ### Answering a question
-
-```mermaid
-flowchart LR
-    q["Question"] --> search["Hybrid search<br/>dense + sparse,<br/>RRF"]
-    search --> rerank["Rerank<br/>cross-encoder,<br/>top 20"]
-    rerank --> gate{"Best score<br/>≥ 0.62?"}
-    gate -- "no" --> refuse["Refuse<br/>no model call"]
-    gate -- "yes" --> context["Context<br/>6 numbered sources<br/>+ figure images"]
-    context --> llm["Claude Sonnet<br/>on Bedrock"]
-    llm --> check["Citation<br/>check"]
-    check --> out["Cited answer"]
-```
 
 1. **Retrieve** (`src/retrieval/service.py`): one Qdrant query fuses dense and
    sparse candidates with Reciprocal Rank Fusion, under the caller's tenant filter.
@@ -403,50 +390,40 @@ stack from ECR images, created and destroyed with Terraform
 2026 and is now torn down (`terraform destroy`); `terraform apply` and a Deploy
 run bring it back in about 40 minutes.
 
-**Delivery.** Every pull request runs the tests and the eval gate; a green merge to `main` builds the images and deploys them over SSM.
-
-```mermaid
-flowchart LR
-    pr["Pull request"] --> ci["CI<br/>ruff · pytest ·<br/>eval gate"]
-    ci -- "green, merged<br/>to main" --> build["Deploy: build<br/>api · worker · ui"]
-    build -- "push" --> ecr[("ECR")]
-    build -- "SSM command" --> deploy["deploy.sh<br/>pull images,<br/>restart stack"]
-    deploy --> smoke["smoke.sh<br/>real models loaded?"]
-    smoke --> ingest["ingest.sh<br/>index new labels"]
-    ecr -. "pull" .-> deploy
-```
-
 ### Deployed architecture
 
-What runs where once deployed. Only the UI is reachable from outside, and only from one IP; the containers reach AWS services through the instance's IAM role, with no keys on disk.
+Every pull request runs the tests and the eval gate; a green merge to `main` builds the images, pushes them to ECR and deploys them to the instance over SSM. Only the UI is reachable from outside, and only from one IP; the containers reach AWS services through the instance's IAM role, with no keys on disk.
 
 ```mermaid
 flowchart TB
-    browser(["Browser · one allowed IP"])
-
-    subgraph ec2 ["EC2 t3.large · Docker Compose (images pulled from ECR on deploy)"]
-        ui["ui<br/>Streamlit :8501"]
-        api["api<br/>search · rerank"]
-        worker["worker<br/>parse · embed"]
-        qdrant[("qdrant")]
-        redis[("redis")]
+    subgraph github ["GitHub Actions"]
+        direction LR
+        pr["Pull request"] --> ci["CI<br/>tests · eval gate"] --> build["Merge to main<br/>build 3 images"]
     end
 
-    cognito["AWS Cognito<br/>user sign-in"]
-    bedrock["AWS Bedrock<br/>Claude Sonnet"]
-    s3[("AWS S3<br/>PDFs · figures")]
-    cw["AWS CloudWatch<br/>logs · alarms · budget"]
+    subgraph aws ["AWS · created and destroyed by Terraform"]
+        direction TB
+        subgraph ec2 ["EC2 t3.large · Docker Compose"]
+            direction LR
+            ui["ui<br/>Streamlit"] --> api["api<br/>search · rerank"] --> qdrant[("qdrant")]
+            redis[("redis")] --> worker["worker<br/>parse · embed"] --> qdrant
+        end
+        subgraph managed ["Managed services · reached through the instance role"]
+            direction LR
+            cognito["Cognito<br/>sign-in"]
+            bedrock["Bedrock<br/>Claude"]
+            s3[("S3<br/>PDFs · figures")]
+            ecr[("ECR<br/>images")]
+            cw["CloudWatch<br/>logs · alarms"]
+            cognito ~~~ bedrock ~~~ s3 ~~~ ecr ~~~ cw
+        end
+        ec2 --- managed
+    end
 
-    browser -- "HTTP" --> ui
-    ui -- "sign in" --> cognito
-    ui -- "question + ID token" --> api
-    api -- "search" --> qdrant
-    redis -- "jobs" --> worker
-    worker -- "chunks" --> qdrant
-    api -- "generate" --> bedrock
-    api -- "figures" --> s3
-    worker -- "PDFs, figures" --> s3
-    api -. "logs" .-> cw
+    browser(["Browser · one allowed IP"])
+    github ~~~ browser
+    github -- "OIDC role: push images, deploy over SSM" --> aws
+    browser -- "HTTP :8501" --> ec2
 ```
 
 | Piece | Choice | Why |
