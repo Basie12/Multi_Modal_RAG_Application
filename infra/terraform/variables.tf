@@ -24,7 +24,7 @@ variable "instance_type" {
 variable "github_repo" {
   description = "owner/name of the GitHub repository whose main branch may deploy."
   type        = string
-  default     = "Basie12/Multimodel_RAG_Application"
+  default     = "Basie12/Multi_Modal_RAG_Application"
 }
 
 variable "github_oidc_sub_prefix" {
@@ -35,7 +35,7 @@ variable "github_oidc_sub_prefix" {
     sub_claim_prefix. Empty = the classic "repo:OWNER/REPO" form only.
   EOT
   type        = string
-  default     = "repo:Basie12@52757110/Multimodel_RAG_Application@1345620787"
+  default     = "repo:Basie12@52757110/Multi_Modal_RAG_Application@1345620787"
 }
 
 variable "create_github_oidc_provider" {
