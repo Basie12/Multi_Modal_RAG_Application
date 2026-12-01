@@ -1,0 +1,4 @@
+# GitHub language stats: the notebooks are walkthroughs with saved outputs
+# (several MB), not the service's code. Count them as documentation so the
+# repository's languages reflect the Python, Terraform and Docker code.
+*.ipynb linguist-documentation
