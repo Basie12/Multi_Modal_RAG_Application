@@ -228,7 +228,6 @@ validated at import). `python config/settings.py` prints what resolved.
 | `AWS_REGION` | `us-east-1` | Bedrock and S3 region |
 | `S3_BUCKET` / `S3_ENDPOINT_URL` / `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | `rag-docs` / — / — / — | Object storage; endpoint and keys only for MinIO |
 | `REDIS_URL` | — | Celery broker |
-| `POSTGRES_DSN` | — | Reserved; compose runs Postgres, but no code uses it yet |
 
 `.env.example` lists them with comments. `.env` is git-ignored and excluded from
 Docker builds.

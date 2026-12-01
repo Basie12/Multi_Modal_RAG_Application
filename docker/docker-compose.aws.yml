@@ -1,5 +1,5 @@
 # The stack on the single AWS instance (infra/terraform). Same services as
-# docker-compose.yml minus MinIO and Postgres (S3 is real; Postgres is unused).
+# docker-compose.yml minus MinIO (S3 is real).
 # Images come from ECR; variables from /opt/rag/.env, written by user_data.
 # Only the UI is published; the API listens on the instance's loopback.
 name: fda-rag

@@ -5,7 +5,6 @@ x-app-env: &app-env
   LOG_LEVEL: INFO
   QDRANT_URL: http://qdrant:6333
   QDRANT_COLLECTION: chunks
-  POSTGRES_DSN: postgresql+asyncpg://rag:rag@postgres:5432/rag
   REDIS_URL: redis://redis:6379/0
   S3_ENDPOINT_URL: http://minio:9000
   # Bedrock credentials from .env; unset in AWS where the
@@ -35,21 +34,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
-
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    ports: ["5432:5432"]
-    environment:
-      POSTGRES_USER: rag
-      POSTGRES_PASSWORD: rag
-      POSTGRES_DB: rag
-    volumes: [postgres_data:/var/lib/postgresql/data]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
 
   redis:
     image: redis:7-alpine
@@ -101,7 +85,6 @@ services:
     # Phase 3 replaces it with presigned S3 uploads.
     depends_on:
       qdrant: {condition: service_healthy}
-      postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
 
   worker:
@@ -128,6 +111,5 @@ services:
 
 volumes:
   qdrant_data:
-  postgres_data:
   redis_data:
   minio_data:

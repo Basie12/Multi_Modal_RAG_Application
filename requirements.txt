@@ -85,9 +85,6 @@ mypy>=1.10.0
 
 # --- Storage & metadata (Phase 3) ---
 # boto3>=1.34.0                 # S3 / MinIO
-# sqlalchemy[asyncio]>=2.0.30
-# asyncpg>=0.29.0
-# alembic>=1.13.0
 
 # --- Async ingestion (Phase 3) ---
 # celery[redis]>=5.4.0          # or: arq>=0.26.0 for a lighter async-native option

@@ -230,8 +230,9 @@ that were retrieved. Comparisons across a whole large table can miss rows.
 The reranked eval needs a 2 GB model and ~10 minutes of CPU per run, and the
 generation eval costs Bedrock calls; both run on demand.
 
-**PostgreSQL** — compose runs it, but no code uses it yet; document metadata
-lives in Qdrant payloads. Needed for identity and the audit trail.
+**PostgreSQL** — not included; document metadata lives in Qdrant payloads. A
+relational store is the next step for identity, document ownership and an
+audit trail.
 
 **OpenTelemetry** — deferred. Retrieval and generation timings are already
 reported per query, and structlog correlates a request across API and worker.

@@ -3,7 +3,7 @@
 
 The API returns 202 and a job id; a worker does the work in another
 process. Something outside both must hold the state or the client has
-nothing to poll. Redis is that something; Postgres takes over in Phase 3.
+nothing to poll. Redis is that something.
 """
 
 from __future__ import annotations
