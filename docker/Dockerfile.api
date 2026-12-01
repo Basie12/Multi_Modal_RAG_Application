@@ -53,7 +53,6 @@ COPY --chown=app:app config/ ./config/
 COPY --chown=app:app src/ ./src/
 COPY --chown=app:app logger/ ./logger/
 COPY --chown=app:app exception/ ./exception/
-COPY --chown=app:app prompt_library/ ./prompt_library/
 USER app
 EXPOSE 8000
 # The models are baked in (HF_HUB_OFFLINE: no Hub lookups, which otherwise

@@ -41,7 +41,6 @@ COPY --chown=app:app config/ ./config/
 COPY --chown=app:app src/ ./src/
 COPY --chown=app:app logger/ ./logger/
 COPY --chown=app:app exception/ ./exception/
-COPY --chown=app:app prompt_library/ ./prompt_library/
 RUN mkdir -p /tmp/work && chown -R app:app /tmp/work
 USER app
 RUN tesseract --version

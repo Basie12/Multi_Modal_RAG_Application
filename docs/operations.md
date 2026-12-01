@@ -177,7 +177,7 @@ stack running with the labels ingested.
 Highlights · 5 figures · 6 tables · 7 chunks · 8 embedding and indexing ·
 9 tenant isolation · 10 hybrid vs reranked retrieval on a section question ·
 11 abstention calibration · 12 the exact prompt and answers · 13 the
-retrieval eval by label and content type · 14 placeholders. It needs no Docker:
+retrieval eval by label and content type. It needs no Docker:
 Qdrant runs in memory and artifacts go to `notebooks/_output/` (git-ignored).
 `02` needs the Docker stack with the labels ingested, and makes three Bedrock
 calls (~$0.03).
