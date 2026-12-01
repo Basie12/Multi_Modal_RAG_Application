@@ -5,8 +5,8 @@ src/ingestion/embedder.py
 Embedding generation, behind a provider interface.
 
 Two reasons for the indirection:
-  - The embedding model is a versioned config value (see
-    config/versions/cfg_*.yaml). Swapping it must not mean rewriting the
+  - The embedding model is a config value (EMBEDDING_MODEL in
+    config/settings.py). Swapping it must not mean rewriting the
     ingestion pipeline, and every eval run records which one produced the
     index.
   - Tests and CI need to run the full pipeline without downloading a

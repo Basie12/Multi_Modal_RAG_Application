@@ -20,7 +20,6 @@ evaluation/results/
 .DS_Store
 docs/
 run_demo.py
-template.py
 apps/
 !apps/ui/
 tests/
