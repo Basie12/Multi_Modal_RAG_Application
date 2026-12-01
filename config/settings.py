@@ -194,7 +194,6 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------
     # Infrastructure — Phase 3+ (unset is fine until then)
     # ------------------------------------------------------------
-    postgres_dsn: Optional[str] = None
     redis_url: Optional[str] = None
     s3_endpoint_url: Optional[str] = None
     s3_bucket: Optional[str] = None
