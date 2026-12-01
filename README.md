@@ -148,3 +148,7 @@ UI: http://localhost:8501 · API docs: http://localhost:8000/docs
 Prescribing information from [DailyMed](https://dailymed.nlm.nih.gov/)
 (U.S. National Library of Medicine). Label versions are listed in
 [docs/architecture.md](docs/architecture.md#corpus).
+
+## License
+
+[MIT](LICENSE)
