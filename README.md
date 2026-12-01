@@ -7,6 +7,10 @@ When the label doesn't say, the system refuses instead of guessing.
 Built for drug-information teams who need answers they can verify. It answers
 from the labels only and does not give medical advice.
 
+## Demo
+
+[![Watch the demo: cited answers from FDA labels](https://img.youtube.com/vi/tLp7N0-A1y0/maxresdefault.jpg)](https://www.youtube.com/watch?v=tLp7N0-A1y0)
+
 ## Highlights
 
 - **Multimodal:** reads tables across page breaks, and figures (survival curves, forest plots) as images
